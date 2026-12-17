@@ -1643,8 +1643,23 @@ def build_tables(
 
     all_rows.sort(key=_sort_key, reverse=True)
 
-    # FIX v1.3: чистый фильтр рабочих сигналов — убираем «ушедший поезд» с плохим EV!
+    # FIX v1.3.1: чистый фильтр + дедупликация соседних линий одного типа в одном матче
+    # (например, оставляем только лучшую фору H2(+6.5) вместо +6.5 и +5.5 подряд,
+    #  но сохраняем разные типы рынков: фора + тотал + ML)
+    def _market_family_key(r: dict) -> tuple:
+        mid = r.get("pinnacle_matchup_id") or r["match"]
+        mkt = r["market"]
+        side = r["side"]
+        if mkt.startswith("SPREAD:"):
+            sdir = "H1" if side.startswith("H1(") else ("H2" if side.startswith("H2(") else side)
+            return (mid, "SPREAD", sdir)
+        if mkt.startswith("TOTAL:"):
+            sdir = "OVER" if side.startswith("OVER") else ("UNDER" if side.startswith("UNDER") else side)
+            return (mid, "TOTAL", sdir)
+        return (mid, mkt, side)
+
     signals: List[dict] = []
+    seen_families = set()
     for r in all_rows:
         if r["note"] == "CHECK_MKT":
             continue
@@ -1665,6 +1680,10 @@ def build_tables(
             or (("FAST_STEAM" in sig_txt or "STEAM" in sig_txt or "RLM" in sig_txt) and ev_ok_steam)
             or ("BOTH_SHARP" in sig_txt and ev_ok_both)
         ):
+            fkey = _market_family_key(r)
+            if fkey in seen_families:
+                continue
+            seen_families.add(fkey)
             signals.append(r)
 
     splits_compare = [
@@ -1681,6 +1700,24 @@ def _save_csv(path: str, rows: List[dict]):
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def group_signals_by_match(signals: List[dict]) -> List[Tuple[dict, List[dict]]]:
+    """
+    Группирует отсортированные сигналы по матчам: 1 матч -> (главный сигнал, [остальные рынки матча]).
+    Порядок матчей сохраняется по силе их главного сигнала.
+    """
+    order: List[str] = []
+    buckets: Dict[str, List[dict]] = {}
+    for s in signals:
+        mid = s.get("pinnacle_matchup_id")
+        mname = s.get("match_name") or s.get("match") or ""
+        mkey = f"id:{mid}" if mid else f"name:{mname}|{s.get('kickoff_utc', '')}"
+        if mkey not in buckets:
+            order.append(mkey)
+            buckets[mkey] = []
+        buckets[mkey].append(s)
+    return [(buckets[k][0], buckets[k][1:]) for k in order]
 
 
 def run_full_scan(db: IceEdgeDB) -> dict:
@@ -1723,9 +1760,11 @@ def run_full_scan(db: IceEdgeDB) -> dict:
     _save_csv(cmp_latest, splits_compare)
     _save_csv(full_latest, all_rows)
 
+    grouped_matches = group_signals_by_match(stored_signals)
     new_alerts = [
-        s for s in stored_signals
-        if db.should_push_alert(s, config.AUTO_PUSH_MIN_EV, now_iso)
+        {"primary": primary, "extras": extras}
+        for primary, extras in grouped_matches
+        if db.should_push_alert(primary, config.AUTO_PUSH_MIN_EV, now_iso)
     ]
 
     esports_matched = sum(1 for r in all_rows if r["sport"] == "esports")
@@ -1740,6 +1779,7 @@ def run_full_scan(db: IceEdgeDB) -> dict:
         "total_markets": len(all_rows),
         "esports_markets": esports_matched,
         "signals_count": len(stored_signals),
+        "unique_matches_count": len(grouped_matches),
         "clv_updated": clv_updated,
         "signals": stored_signals,
         "new_alerts": new_alerts,

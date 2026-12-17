@@ -42,7 +42,7 @@ from aiogram.types import (
 
 import config
 from db import IceEdgeDB
-from scanner import run_full_scan, run_health_check
+from scanner import group_signals_by_match, run_full_scan, run_health_check
 from settler import auto_settle_pending
 import sheets_sync
 
@@ -81,7 +81,15 @@ def get_notify_chat_ids() -> List[int]:
     return [int(saved)] if saved.lstrip("-").isdigit() else []
 
 
-def fmt_signal_card(s: dict) -> str:
+def _short_market_label(s: dict) -> str:
+    mkt = str(s.get("market") or "")
+    side = str(s.get("side") or "")
+    if mkt in ("ML", "1X2"):
+        return f"{mkt} {side}"
+    return side
+
+
+def fmt_signal_card(s: dict, extras: Optional[List[dict]] = None) -> str:
     ev = s.get("ev_pct") if "ev_pct" in s else s.get("ev_%")
     ev_str = f"<b>{float(ev):+.2f}%</b>" if isinstance(ev, (int, float)) else "<i>OT/REG</i>"
 
@@ -105,9 +113,20 @@ def fmt_signal_card(s: dict) -> str:
         split_parts.append(f"DK {float(dk_t):.0f}/{float(dk_m):.0f} ({diff:+.0f})")
     splits_line = f"\n📊 Сплиты: {' | '.join(split_parts)}" if split_parts else ""
 
+    extras_line = ""
+    if extras:
+        ex_parts = []
+        for ex in extras[:3]:
+            ex_ev = ex.get("ev_pct") if "ev_pct" in ex else ex.get("ev_%")
+            ex_ev_s = f" {float(ex_ev):+.1f}%" if isinstance(ex_ev, (int, float)) else ""
+            ex_lbl = html.escape(_short_market_label(ex))
+            ex_parts.append(f"{ex_lbl} @ {float(ex['fonbet_odds']):.2f} ({ex_ev_s.strip() or 'OT/REG'})")
+        more = f" (+{len(extras) - 3})" if len(extras) > 3 else ""
+        extras_line = f"\n📎 Ещё в матче: {' | '.join(ex_parts)}{more}"
+
     match_name = html.escape(str(s.get("match_name") or s.get("match") or ""))
     league = html.escape(str(s.get("league") or ""))
-    side = html.escape(str(s.get("side") or ""))
+    side = html.escape(_short_market_label(s))
     sig_tags = html.escape(str(s.get("signal") or ""))
     note = html.escape(str(s.get("note") or ""))
     note_str = f" [{note}]" if note else ""
@@ -123,12 +142,28 @@ def fmt_signal_card(s: dict) -> str:
         f"🏟 <b>{match_name}</b> ({ko_disp} {config.DISPLAY_TZ_LABEL})\n"
         f"👉 Ставка: <b>{side}</b> @ <b>{fon:.2f}</b> (Фонбет)\n"
         f"📈 Pin: {pin_now:.2f} (fair {pin_fair:.2f}, маржа {margin:.1f}%) | EV: {ev_str} | Дрифт: {drift_str}{d1h_str}"
-        f"{splits_line}\n"
+        f"{splits_line}"
+        f"{extras_line}\n"
         f"🏷 <code>{sig_tags}{note_str}</code>"
     )
 
 
-def signal_track_kb(sig_id: int) -> InlineKeyboardMarkup:
+def signal_track_kb(primary: dict, extras: Optional[List[dict]] = None) -> InlineKeyboardMarkup:
+    sig_id = primary["sig_id"]
+    if extras:
+        p_lbl = _short_market_label(primary)
+        rows = [[
+            InlineKeyboardButton(text=f"➕ {p_lbl} (1.0u)"[:32], callback_data=f"track:{sig_id}:1.0"),
+            InlineKeyboardButton(text="➕ (0.5u)", callback_data=f"track:{sig_id}:0.5"),
+        ]]
+        alt_row = []
+        for ex in extras[:2]:
+            ex_lbl = f"➕ {_short_market_label(ex)} @ {float(ex['fonbet_odds']):.2f}"
+            alt_row.append(InlineKeyboardButton(text=ex_lbl[:32], callback_data=f"track:{ex['sig_id']}:1.0"))
+        if alt_row:
+            rows.append(alt_row)
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="➕ В трекер (1.0u)", callback_data=f"track:{sig_id}:1.0"),
         InlineKeyboardButton(text="➕ В трекер (0.5u)", callback_data=f"track:{sig_id}:0.5"),
@@ -160,7 +195,7 @@ async def cmd_start(message: Message):
     gs_status = "подключена ✅" if sheets_sync.is_enabled() else "выключена (SQLite)"
 
     text = (
-        "⚡ <b>ICE-EDGE Bot v1.3 (Engine v4.3 · Railway 24/7)</b>\n\n"
+        "⚡ <b>ICE-EDGE Bot v1.3.1 (Engine v4.3 · Railway 24/7)</b>\n\n"
         f"• Твой ID: <code>{message.from_user.id}</code>\n"
         f"• Время выдачи: <b>{config.DISPLAY_TZ_LABEL}</b> (UTC+{config.DISPLAY_TZ_OFFSET_HOURS})\n"
         f"• Дисциплины ({len(config.ENABLED_SPORTS)}): <code>{', '.join(config.ENABLED_SPORTS)}</code>\n"
@@ -183,7 +218,7 @@ async def cmd_health(message: Message):
     msg = await message.answer("🩺 Проверяю связь со всеми 4 источниками...")
     checks = await asyncio.to_thread(run_health_check)
     lines = [
-        "🩺 <b>Диагностика источников ICE-EDGE v1.3</b>",
+        "🩺 <b>Диагностика источников ICE-EDGE v1.3.1</b>",
         f"• PROXY_FOREIGN: <code>{'ON' if config.PROXY_FOREIGN else 'direct'}</code>",
         f"• PROXY_FONBET: <code>{'ON' if config.PROXY_FONBET else 'direct'}</code>",
         f"• Хранилище: <code>{html.escape(config.DB_PATH)}</code>",
@@ -235,17 +270,21 @@ async def cmd_scan(message: Message):
         f"• Pinnacle: {res['pinnacle_games']} | Фонбет: {res['fonbet_games']}\n"
         f"• Сплиты AN: {res['an_games']} | DK: {res['dk_games']}\n"
         f"• Сшито матчей: <b>{res['matched_games']}</b> ({res['total_markets']} рынков, киберспорт: {res['esports_markets']})\n"
-        f"• Чистых сигналов: <b>{res['signals_count']}</b> | Обновлено CLV: {res['clv_updated']}"
+        f"• Чистых сигналов: <b>{res['signals_count']}</b> (матчей: <b>{res['unique_matches_count']}</b>) | Обновлено CLV: {res['clv_updated']}"
     )
     await wait_msg.edit_text(summary)
 
-    if res["signals"]:
-        for s in res["signals"][:5]:
-            await message.answer(fmt_signal_card(s), reply_markup=signal_track_kb(s["sig_id"]))
-        if res["signals_count"] > 5:
+    grouped = group_signals_by_match(res["signals"])
+    if grouped:
+        for primary, extras in grouped[:5]:
             await message.answer(
-                f"Показаны Топ-5 из {res['signals_count']}. "
-                "Жми <b>🎯 Сигналы</b> для списка или <b>📤 Экспорт для AI</b> для полного CSV."
+                fmt_signal_card(primary, extras),
+                reply_markup=signal_track_kb(primary, extras),
+            )
+        if len(grouped) > 5:
+            await message.answer(
+                f"Показаны Топ-5 матчей из {len(grouped)} ({res['signals_count']} рынков). "
+                "Жми <b>🎯 Сигналы</b> для полного списка или <b>📤 Экспорт для AI</b> для CSV."
             )
 
 
@@ -535,12 +574,14 @@ async def background_scan_loop(bot: Bot):
             if res["new_alerts"]:
                 chat_ids = get_notify_chat_ids()
                 for cid in chat_ids:
-                    for sig in res["new_alerts"][:6]:
+                    for alert_grp in res["new_alerts"][:6]:
+                        primary = alert_grp["primary"]
+                        extras = alert_grp["extras"]
                         try:
                             await bot.send_message(
                                 cid,
-                                "🔔 <b>Новый сигнал ICE-EDGE</b>\n" + fmt_signal_card(sig),
-                                reply_markup=signal_track_kb(sig["sig_id"]),
+                                "🔔 <b>Новый сигнал ICE-EDGE</b>\n" + fmt_signal_card(primary, extras),
+                                reply_markup=signal_track_kb(primary, extras),
                             )
                             await asyncio.sleep(0.3)
                         except Exception as send_err:
@@ -648,7 +689,7 @@ async def main():
 
     tg_proxy = resolve_telegram_proxy()
     logger.info(
-        "Запуск ICE-EDGE Bot v1.3 (DB=%s, TZ=%s, TG proxy=%s)",
+        "Запуск ICE-EDGE Bot v1.3.1 (DB=%s, TZ=%s, TG proxy=%s)",
         config.DB_PATH, config.DISPLAY_TZ_LABEL, tg_proxy or "direct",
     )
 

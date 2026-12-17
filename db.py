@@ -310,7 +310,9 @@ class IceEdgeDB:
         if not qualifies:
             return False
 
-        key = f"{sig.get('pinnacle_matchup_id')}|{sig['market']}|{sig['side']}"
+        mid = sig.get('pinnacle_matchup_id')
+        mname = sig.get('match_name') or sig.get('match') or ''
+        key = f"match:{mid}" if mid else f"match:{mname}|{sig.get('kickoff_utc', '')}"
         row = self.conn.execute(
             "SELECT last_ev, last_drift FROM pushed_alerts WHERE alert_key = ?", (key,)
         ).fetchone()
