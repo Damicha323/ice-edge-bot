@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""SQLite база v1.3: история Pinnacle (open->now + 1h snapshots), сигналы, трекер, CLV и Feedback Digest."""
+
+import datetime as dt
+import os
+import sqlite3
+from typing import Any, Dict, List, Optional, Tuple
+
+import config
+
+
+class IceEdgeDB:
+    def __init__(self, path: str):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self):
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS pinnacle_odds (
+                matchup_id INTEGER NOT NULL,
+                market_key TEXT NOT NULL,
+                side TEXT NOT NULL,
+                sport TEXT,
+                league TEXT,
+                match_name TEXT,
+                kickoff_utc TEXT,
+                open_odds REAL NOT NULL,
+                open_ts TEXT NOT NULL,
+                last_odds REAL NOT NULL,
+                last_ts TEXT NOT NULL,
+                runs INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (matchup_id, market_key, side)
+            );
+
+            CREATE TABLE IF NOT EXISTS pinnacle_snapshots (
+                matchup_id INTEGER NOT NULL,
+                market_key TEXT NOT NULL,
+                side TEXT NOT NULL,
+                ts_epoch INTEGER NOT NULL,
+                odds REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pin_snap_lookup
+                ON pinnacle_snapshots (matchup_id, market_key, side, ts_epoch);
+
+            CREATE TABLE IF NOT EXISTS latest_signals (
+                sig_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_ts TEXT NOT NULL,
+                pinnacle_matchup_id INTEGER,
+                fonbet_event_id INTEGER,
+                sport TEXT,
+                league TEXT,
+                kickoff_utc TEXT,
+                match_name TEXT,
+                market TEXT,
+                side TEXT,
+                pin_open REAL,
+                pin_now REAL,
+                pin_drift_pct REAL,
+                pin_drift_1h_pct REAL,
+                pin_margin_pct REAL,
+                pin_fair REAL,
+                fonbet_odds REAL,
+                ev_pct REAL,
+                an_tkt REAL,
+                an_mny REAL,
+                an_diff REAL,
+                dk_tkt REAL,
+                dk_mny REAL,
+                dk_diff REAL,
+                runs INTEGER,
+                signal TEXT,
+                note TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS pushed_alerts (
+                alert_key TEXT PRIMARY KEY,
+                last_ev REAL,
+                last_drift REAL,
+                pushed_utc TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tracked_bets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_utc TEXT NOT NULL,
+                kickoff_utc TEXT NOT NULL,
+                sport TEXT NOT NULL,
+                league TEXT,
+                match_name TEXT NOT NULL,
+                market TEXT NOT NULL,
+                side TEXT NOT NULL,
+                pinnacle_matchup_id INTEGER,
+                fonbet_event_id INTEGER,
+                entry_odds REAL NOT NULL,
+                pin_open REAL,
+                pin_entry_fair REAL,
+                pin_margin_pct REAL,
+                ev_entry REAL,
+                pin_close_fair REAL,
+                clv_pct REAL,
+                an_tkt REAL,
+                an_mny REAL,
+                an_diff REAL,
+                dk_tkt REAL,
+                dk_mny REAL,
+                dk_diff REAL,
+                signal_tags TEXT,
+                stake REAL NOT NULL DEFAULT 1.0,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                final_score TEXT,
+                profit REAL,
+                settled_utc TEXT,
+                settle_source TEXT,
+                note TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+        """)
+        # Безопасная миграция со старой БД v1.0-v1.2
+        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(latest_signals)").fetchall()}
+        if "pin_drift_1h_pct" not in cols:
+            self.conn.execute("ALTER TABLE latest_signals ADD COLUMN pin_drift_1h_pct REAL")
+        self.conn.commit()
+
+    def set_meta(self, key: str, value: str):
+        self.conn.execute(
+            "INSERT OR REPLACE INTO bot_meta (key, value) VALUES (?, ?)", (key, value)
+        )
+        self.conn.commit()
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM bot_meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def create_backup_file(self, dst_path: str):
+        """Создаёт консистентную копию SQLite БД (безопасно во время работы бота)."""
+        os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+        if os.path.exists(dst_path):
+            os.remove(dst_path)
+        dst_conn = sqlite3.connect(dst_path)
+        try:
+            self.conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+
+    # --- Pinnacle History & Rolling 1h Snapshots ---
+
+    def record_and_get_open(
+        self,
+        matchup_id: int,
+        market_key: str,
+        side: str,
+        sport: str,
+        league: str,
+        match_name: str,
+        kickoff_utc: str,
+        now_odds: float,
+        now_ts: str,
+    ) -> Tuple[float, int]:
+        row = self.conn.execute(
+            "SELECT open_odds, runs FROM pinnacle_odds "
+            "WHERE matchup_id = ? AND market_key = ? AND side = ?",
+            (matchup_id, market_key, side),
+        ).fetchone()
+        if row is None:
+            self.conn.execute(
+                """INSERT INTO pinnacle_odds
+                   (matchup_id, market_key, side, sport, league, match_name,
+                    kickoff_utc, open_odds, open_ts, last_odds, last_ts, runs)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                (matchup_id, market_key, side, sport, league, match_name,
+                 kickoff_utc, now_odds, now_ts, now_odds, now_ts),
+            )
+            return now_odds, 1
+        open_odds, runs = float(row["open_odds"]), int(row["runs"]) + 1
+        self.conn.execute(
+            """UPDATE pinnacle_odds
+               SET last_odds = ?, last_ts = ?, runs = ?
+               WHERE matchup_id = ? AND market_key = ? AND side = ?""",
+            (now_odds, now_ts, runs, matchup_id, market_key, side),
+        )
+        return open_odds, runs
+
+    def record_snapshot_and_get_1h_drift(
+        self,
+        matchup_id: int,
+        market_key: str,
+        side: str,
+        now_odds: float,
+        now_epoch: int,
+    ) -> Optional[float]:
+        """
+        Сохраняет срез Pinnacle (не чаще раза в 10 мин) и возвращает изменение кэфа
+        за последние ~60 мин (ищет срез в окне 30..120 мин назад, ближайший к 60 мин).
+        """
+        rows = self.conn.execute(
+            """SELECT ts_epoch, odds FROM pinnacle_snapshots
+               WHERE matchup_id = ? AND market_key = ? AND side = ? AND ts_epoch >= ?
+               ORDER BY ts_epoch DESC""",
+            (matchup_id, market_key, side, now_epoch - 7800),
+        ).fetchall()
+
+        should_insert = True
+        if rows and (now_epoch - int(rows[0]["ts_epoch"])) < 600:
+            should_insert = False
+
+        if should_insert:
+            self.conn.execute(
+                """INSERT INTO pinnacle_snapshots (matchup_id, market_key, side, ts_epoch, odds)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (matchup_id, market_key, side, now_epoch, now_odds),
+            )
+
+        # Ищем срез в интервале 30..120 мин назад, максимально близкий к 60 мин (3600 сек)
+        target_ts = now_epoch - 3600
+        best_odds: Optional[float] = None
+        best_dist = 999999
+        for r in rows:
+            age = now_epoch - int(r["ts_epoch"])
+            if 1800 <= age <= 7200:
+                dist = abs(int(r["ts_epoch"]) - target_ts)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_odds = float(r["odds"])
+
+        if best_odds and best_odds > 0:
+            return round(((now_odds / best_odds) - 1.0) * 100.0, 2)
+        return None
+
+    def cleanup_old(self, cutoff_iso: str, now_epoch: int):
+        self.conn.execute("DELETE FROM pinnacle_odds WHERE kickoff_utc < ?", (cutoff_iso,))
+        self.conn.execute("DELETE FROM pushed_alerts WHERE pushed_utc < ?", (cutoff_iso,))
+        self.conn.execute("DELETE FROM pinnacle_snapshots WHERE ts_epoch < ?", (now_epoch - 14400,))
+        self.conn.commit()
+
+    # --- Latest Signals ---
+
+    def replace_latest_signals(self, signals: List[dict], scan_ts: str) -> List[dict]:
+        self.conn.execute("DELETE FROM latest_signals")
+        stored: List[dict] = []
+        for s in signals:
+            d1h = s.get("pin_drift_1h_%")
+            cur = self.conn.execute(
+                """INSERT INTO latest_signals (
+                    scan_ts, pinnacle_matchup_id, fonbet_event_id,
+                    sport, league, kickoff_utc, match_name, market, side,
+                    pin_open, pin_now, pin_drift_pct, pin_drift_1h_pct, pin_margin_pct, pin_fair,
+                    fonbet_odds, ev_pct, an_tkt, an_mny, an_diff,
+                    dk_tkt, dk_mny, dk_diff, runs, signal, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    scan_ts,
+                    s.get("pinnacle_matchup_id"),
+                    s.get("fonbet_event_id"),
+                    s["sport"], s["league"], s["kickoff_utc"], s["match"], s["market"], s["side"],
+                    s["pin_open"], s["pin_now"], s["pin_drift_%"],
+                    float(d1h) if isinstance(d1h, (int, float)) else None,
+                    s["pin_margin_%"], s["pin_fair"],
+                    s["fonbet_odds"],
+                    s["ev_%"] if isinstance(s["ev_%"], (int, float)) else None,
+                    _opt_float(s.get("an_tkt_%")), _opt_float(s.get("an_mny_%")), _opt_float(s.get("an_diff")),
+                    _opt_float(s.get("dk_tkt_%")), _opt_float(s.get("dk_mny_%")), _opt_float(s.get("dk_diff")),
+                    s["runs"], s["signal"], s.get("note", ""),
+                ),
+            )
+            item = dict(s)
+            item["sig_id"] = cur.lastrowid
+            stored.append(item)
+        self.conn.commit()
+        return stored
+
+    def get_latest_signals(self, limit: int = 50, offset: int = 0) -> List[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM latest_signals ORDER BY sig_id ASC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_latest_signals(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) AS c FROM latest_signals").fetchone()
+        return int(row["c"]) if row else 0
+
+    def get_signal_by_id(self, sig_id: int) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT * FROM latest_signals WHERE sig_id = ?", (sig_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def should_push_alert(self, sig: dict, min_ev_push: float, now_iso: str) -> bool:
+        ev = sig.get("ev_%")
+        ev_is_num = isinstance(ev, (int, float))
+        ev_val = float(ev) if ev_is_num else -99.0
+        drift = float(sig.get("pin_drift_%") or 0.0)
+        tags = sig.get("signal", "")
+
+        ev_ok_steam = (not ev_is_num) or (ev_val >= config.STEAM_RLM_MIN_EV)
+        ev_ok_both = (not ev_is_num) or (ev_val >= config.BOTH_SHARP_MIN_EV)
+
+        qualifies = (
+            (ev_is_num and ev_val >= min_ev_push)
+            or (("FAST_STEAM" in tags or "STEAM" in tags or "RLM" in tags) and ev_ok_steam)
+            or ("BOTH_SHARP" in tags and ev_ok_both)
+        )
+        if not qualifies:
+            return False
+
+        key = f"{sig.get('pinnacle_matchup_id')}|{sig['market']}|{sig['side']}"
+        row = self.conn.execute(
+            "SELECT last_ev, last_drift FROM pushed_alerts WHERE alert_key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            self.conn.execute(
+                "INSERT INTO pushed_alerts (alert_key, last_ev, last_drift, pushed_utc) VALUES (?, ?, ?, ?)",
+                (key, ev_val, drift, now_iso),
+            )
+            self.conn.commit()
+            return True
+
+        old_ev = float(row["last_ev"])
+        old_drift = float(row["last_drift"])
+        if (ev_is_num and ev_val >= old_ev + 2.0 and ev_val >= min_ev_push) or (drift <= old_drift - 4.0 and ev_ok_steam):
+            self.conn.execute(
+                "UPDATE pushed_alerts SET last_ev = ?, last_drift = ?, pushed_utc = ? WHERE alert_key = ?",
+                (ev_val, drift, now_iso, key),
+            )
+            self.conn.commit()
+            return True
+        return False
+
+    # --- Tracked Bets & CLV ---
+
+    def track_from_signal(self, sig: dict, stake: float = 1.0) -> Tuple[int, bool]:
+        existing = self.conn.execute(
+            """SELECT id FROM tracked_bets
+               WHERE status = 'PENDING' AND match_name = ? AND market = ? AND side = ?
+               AND kickoff_utc = ?""",
+            (sig["match_name"], sig["market"], sig["side"], sig["kickoff_utc"]),
+        ).fetchone()
+        if existing:
+            return int(existing["id"]), False
+
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        cur = self.conn.execute(
+            """INSERT INTO tracked_bets (
+                created_utc, kickoff_utc, sport, league, match_name, market, side,
+                pinnacle_matchup_id, fonbet_event_id,
+                entry_odds, pin_open, pin_entry_fair, pin_margin_pct, ev_entry,
+                pin_close_fair, clv_pct,
+                an_tkt, an_mny, an_diff, dk_tkt, dk_mny, dk_diff,
+                signal_tags, stake, status, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)""",
+            (
+                now_iso, sig["kickoff_utc"], sig["sport"], sig.get("league", ""),
+                sig["match_name"], sig["market"], sig["side"],
+                sig.get("pinnacle_matchup_id"), sig.get("fonbet_event_id"),
+                sig["fonbet_odds"], sig.get("pin_open"), sig.get("pin_fair"),
+                sig.get("pin_margin_pct"), sig.get("ev_pct"),
+                sig.get("pin_fair"), sig.get("ev_pct"),
+                sig.get("an_tkt"), sig.get("an_mny"), sig.get("an_diff"),
+                sig.get("dk_tkt"), sig.get("dk_mny"), sig.get("dk_diff"),
+                sig.get("signal", ""), stake, sig.get("note", ""),
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid), True
+
+    def track_manual_bet(
+        self,
+        sport: str,
+        match_name: str,
+        market: str,
+        side: str,
+        entry_odds: float,
+        stake: float = 1.0,
+        kickoff_utc: Optional[str] = None,
+        note: str = "MANUAL",
+    ) -> int:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        now_iso = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+        ko = kickoff_utc or now_utc.strftime("%Y-%m-%d %H:%M")
+        cur = self.conn.execute(
+            """INSERT INTO tracked_bets (
+                created_utc, kickoff_utc, sport, league, match_name, market, side,
+                entry_odds, signal_tags, stake, status, note
+            ) VALUES (?, ?, ?, '', ?, ?, ?, ?, 'MANUAL', ?, 'PENDING', ?)""",
+            (now_iso, ko, sport.lower(), match_name, market.upper(), side, entry_odds, stake, note),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def update_clv_from_pinnacle(self, pin_events: List[dict], now_utc: dt.datetime) -> int:
+        pending = self.get_pending_bets()
+        if not pending:
+            return 0
+        by_mid = {int(ev["matchup_id"]): ev for ev in pin_events}
+        updated = 0
+        for bet in pending:
+            mid = bet.get("pinnacle_matchup_id")
+            if not mid or int(mid) not in by_mid:
+                continue
+            ev = by_mid[int(mid)]
+            if ev["kickoff_dt"] < now_utc - dt.timedelta(minutes=2):
+                continue
+            mkt = ev["markets"].get(bet["market"])
+            if not mkt:
+                continue
+            sinfo = mkt.get(bet["side"])
+            if not sinfo:
+                continue
+            close_fair = round(float(sinfo["fair_odds"]), 3)
+            entry_odds = float(bet["entry_odds"])
+            if "OT_vs_REG" in (bet.get("note") or ""):
+                clv = None
+            else:
+                clv = round(((entry_odds / close_fair) - 1.0) * 100.0, 2)
+            self.conn.execute(
+                "UPDATE tracked_bets SET pin_close_fair = ?, clv_pct = ? WHERE id = ?",
+                (close_fair, clv, bet["id"]),
+            )
+            updated += 1
+        if updated:
+            self.conn.commit()
+        return updated
+
+    def get_pending_bets(self) -> List[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM tracked_bets WHERE status = 'PENDING' ORDER BY kickoff_utc ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_all_bets(self, limit: int = 500) -> List[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM tracked_bets ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_bet_by_id(self, bet_id: int) -> Optional[dict]:
+        row = self.conn.execute("SELECT * FROM tracked_bets WHERE id = ?", (bet_id,)).fetchone()
+        return dict(row) if row else None
+
+    def settle_bet(
+        self,
+        bet_id: int,
+        status: str,
+        final_score: str = "",
+        source: str = "MANUAL",
+    ) -> Optional[dict]:
+        bet = self.get_bet_by_id(bet_id)
+        if not bet:
+            return None
+        status = status.upper()
+        stake = float(bet["stake"])
+        odds = float(bet["entry_odds"])
+        if status == "WIN":
+            profit = round(stake * (odds - 1.0), 3)
+        elif status == "LOSS":
+            profit = round(-stake, 3)
+        else:
+            profit = 0.0
+
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        self.conn.execute(
+            """UPDATE tracked_bets
+               SET status = ?, final_score = ?, profit = ?, settled_utc = ?, settle_source = ?
+               WHERE id = ?""",
+            (status, final_score, profit, now_iso, source, bet_id),
+        )
+        self.conn.commit()
+        return self.get_bet_by_id(bet_id)
+
+    def delete_bet(self, bet_id: int) -> bool:
+        cur = self.conn.execute("DELETE FROM tracked_bets WHERE id = ?", (bet_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    # --- Feedback Digest (всё время в МСК+2) ---
+
+    def build_feedback_digest(self) -> str:
+        bets = self.get_all_bets(limit=1000)
+        settled = [b for b in bets if b["status"] in ("WIN", "LOSS", "PUSH")]
+        pending = [b for b in bets if b["status"] == "PENDING"]
+
+        lines: List[str] = []
+        now_disp = config.format_display_time(dt.datetime.now(dt.timezone.utc))
+        tz_lbl = config.DISPLAY_TZ_LABEL
+        lines.append(f"# ICE-EDGE FEEDBACK DIGEST ({now_disp} {tz_lbl})")
+        lines.append("")
+
+        if not settled:
+            lines.append(f"Рассчитанных ставок пока нет. Активных в трекере (PENDING): {len(pending)}.")
+            if pending:
+                lines.append("")
+                lines.append(f"## Активные ставки (PENDING, время {tz_lbl})")
+                for b in pending:
+                    clv_s = f"{b['clv_pct']:+.2f}%" if b["clv_pct"] is not None else "n/a"
+                    ko_disp = config.format_display_time(b["kickoff_utc"])
+                    lines.append(
+                        f"- #{b['id']} [{b['sport']}] ({ko_disp}) {b['match_name']} | {b['side']} @ {b['entry_odds']:.2f} "
+                        f"| EV:{b['ev_entry'] if b['ev_entry'] is not None else 'n/a'} | CLV:{clv_s} | {b['signal_tags']}"
+                    )
+            return "\n".join(lines)
+
+        def _agg(subset: List[dict]) -> Dict[str, Any]:
+            w = sum(1 for b in subset if b["status"] == "WIN")
+            l = sum(1 for b in subset if b["status"] == "LOSS")
+            p = sum(1 for b in subset if b["status"] == "PUSH")
+            staked = sum(float(b["stake"]) for b in subset if b["status"] in ("WIN", "LOSS"))
+            prof = sum(float(b["profit"] or 0.0) for b in subset)
+            roi = (prof / staked * 100.0) if staked > 0 else 0.0
+            wr = (w / (w + l) * 100.0) if (w + l) > 0 else 0.0
+            clvs = [float(b["clv_pct"]) for b in subset if b["clv_pct"] is not None]
+            avg_clv = sum(clvs) / len(clvs) if clvs else None
+            evs = [float(b["ev_entry"]) for b in subset if b["ev_entry"] is not None]
+            avg_ev = sum(evs) / len(evs) if evs else None
+            return {
+                "n": len(subset), "w": w, "l": l, "p": p,
+                "wr": wr, "profit": prof, "roi": roi,
+                "avg_clv": avg_clv, "avg_ev": avg_ev,
+            }
+
+        ov = _agg(settled)
+        clv_txt = f"{ov['avg_clv']:+.2f}%" if ov["avg_clv"] is not None else "n/a"
+        ev_txt = f"{ov['avg_ev']:+.2f}%" if ov["avg_ev"] is not None else "n/a"
+
+        lines.append("## 1. Общий итог")
+        lines.append(
+            f"- Рассчитано: **{ov['n']}** (`{ov['w']}W - {ov['l']}L - {ov['p']}P`, Winrate **{ov['wr']:.1f}%**) | В игре: {len(pending)}"
+        )
+        lines.append(
+            f"- Профит: **{ov['profit']:+.2f} u** | ROI: **{ov['roi']:+.2f}%** | Avg EV входа: **{ev_txt}** | Avg CLV: **{clv_txt}**"
+        )
+        lines.append("")
+
+        lines.append("## 2. Разбивка по видам спорта")
+        lines.append("| Спорт | Ставок (W-L-P) | Профит | ROI% | Avg CLV% | Статус |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        for sp in sorted({b["sport"] for b in settled}):
+            a = _agg([b for b in settled if b["sport"] == sp])
+            c_s = f"{a['avg_clv']:+.2f}%" if a["avg_clv"] is not None else "n/a"
+            badge = "нейтрально"
+            if a["n"] >= 5 and a["roi"] <= -10.0 and (a["avg_clv"] is None or a["avg_clv"] < 0):
+                badge = "COLD (осторожно)"
+            elif a["n"] >= 5 and a["roi"] >= 5.0 and (a["avg_clv"] is None or a["avg_clv"] >= 0):
+                badge = "HOT (приоритет)"
+            lines.append(
+                f"| {sp} | {a['n']} ({a['w']}-{a['l']}-{a['p']}) | {a['profit']:+.2f}u | {a['roi']:+.1f}% | {c_s} | {badge} |"
+            )
+        lines.append("")
+
+        lines.append("## 3. Эффективность сигналов (включая AN vs DK)")
+        lines.append("| Сигнал | Ставок (W-L-P) | Профит | ROI% | Avg CLV% |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: |")
+        for tag in ("EV+", "FAST_STEAM", "STEAM", "RLM", "BOTH_SHARP", "AN_SHARP", "DK_SHARP", "MANUAL"):
+            sub = [b for b in settled if tag in (b.get("signal_tags") or "")]
+            if not sub:
+                continue
+            a = _agg(sub)
+            c_s = f"{a['avg_clv']:+.2f}%" if a["avg_clv"] is not None else "n/a"
+            lines.append(
+                f"| {tag} | {a['n']} ({a['w']}-{a['l']}-{a['p']}) | {a['profit']:+.2f}u | {a['roi']:+.1f}% | {c_s} |"
+            )
+        lines.append("")
+
+        lines.append("## 4. Диапазоны коэффициентов")
+        buckets = [
+            ("1.45 - 1.80", lambda o: o <= 1.80),
+            ("1.81 - 2.30", lambda o: 1.80 < o <= 2.30),
+            ("2.31 - 3.20", lambda o: 2.30 < o <= 3.20),
+            ("3.21+", lambda o: o > 3.20),
+        ]
+        for label, fn in buckets:
+            sub = [b for b in settled if fn(float(b["entry_odds"]))]
+            if not sub:
+                continue
+            a = _agg(sub)
+            c_s = f"{a['avg_clv']:+.2f}%" if a["avg_clv"] is not None else "n/a"
+            lines.append(
+                f"- `{label}`: {a['n']} ст. ({a['w']}-{a['l']}-{a['p']}) | {a['profit']:+.2f}u | ROI {a['roi']:+.1f}% | CLV {c_s}"
+            )
+        lines.append("")
+
+        if pending:
+            lines.append(f"## 5. Активные ставки (PENDING, {tz_lbl})")
+            for b in pending:
+                clv_s = f"{b['clv_pct']:+.1f}%" if b["clv_pct"] is not None else "n/a"
+                ko_disp = config.format_display_time(b["kickoff_utc"])
+                lines.append(
+                    f"- #{b['id']} [{b['sport']}] ({ko_disp}) {b['match_name']} | {b['side']} @ {b['entry_odds']:.2f} "
+                    f"(CLV {clv_s}) [{b['signal_tags']}]"
+                )
+            lines.append("")
+
+        lines.append("## 6. Последние рассчитанные прогнозы")
+        for b in settled[:15]:
+            clv_s = f"{b['clv_pct']:+.1f}%" if b["clv_pct"] is not None else "n/a"
+            sc = b["final_score"] or "-"
+            lines.append(
+                f"- #{b['id']} [{b['sport']}] {b['match_name']} | {b['side']} @ {b['entry_odds']:.2f} -> "
+                f"**{b['status']}** ({sc}, {float(b['profit'] or 0):+.2f}u, CLV {clv_s}) [{b['signal_tags']}]"
+            )
+
+        return "\n".join(lines)
+
+    def close(self):
+        self.conn.commit()
+        self.conn.close()
+
+
+def _opt_float(val) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
