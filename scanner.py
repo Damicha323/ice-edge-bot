@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ICE-EDGE Scanner Engine v4.3:
+ICE-EDGE Scanner Engine v4.4:
 Direct Pinnacle + Action Network + DraftKings + Fonbet -> DB + CSV (МСК+2).
 
 Обновления v4.3:
@@ -28,6 +28,7 @@ import os
 import re
 import time
 import unicodedata
+import zipfile
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -1493,13 +1494,32 @@ CSV_FIELDS = [
     "fonbet_odds", "ev_%",
     "an_tkt_%", "an_mny_%", "an_diff",
     "dk_tkt_%", "dk_mny_%", "dk_diff",
+    "split_conf", "baskets", "confirmations", "data_quality",
     "runs", "signal", "note",
 ]
+
+SLATE_PRESETS = {
+    "all": ("Вся масса (все виды спорта)", None, None),
+    "soccer": ("Футбол (все лиги)", "soccer", None),
+    "tennis": ("Теннис", "tennis", None),
+    "basketball": ("Баскетбол (все лиги)", "basketball", None),
+    "nba": ("NBA", "basketball", ("nba",)),
+    "euroleague": ("Евролига", "basketball", ("euroleague",)),
+    "hockey": ("Хоккей (все лиги)", "hockey", None),
+    "nhl": ("NHL", "hockey", ("nhl",)),
+    "khl": ("КХЛ", "hockey", ("khl", "кхл")),
+    "esports": ("Киберспорт", "esports", None),
+    "nfl": ("NFL", "nfl", None),
+    "handball": ("Гандбол", "handball", None),
+    "volleyball": ("Волейбол", "volleyball", None),
+    "baseball": ("Бейсбол", "baseball", None),
+    "cricket": ("Крикет", "cricket", None),
+    "futsal": ("Футзал", "futsal", None),
+}
 
 
 def match_fonbet_event(pin_ev: dict, fon_by_sport: Dict[str, List[dict]]) -> Optional[dict]:
     best_ev, best_score = None, 0.0
-    # В киберспорте матчи часто сдвигают по расписанию на 1-2 часа (задержки серий BO3)
     max_diff_min = 120.0 if pin_ev["sport"] == "esports" else 45.0
     for fev in fon_by_sport.get(pin_ev["sport"], []):
         if abs((fev["kickoff_dt"] - pin_ev["kickoff_dt"]).total_seconds()) / 60.0 > max_diff_min:
@@ -1513,6 +1533,108 @@ def match_fonbet_event(pin_ev: dict, fon_by_sport: Dict[str, List[dict]]) -> Opt
     return best_ev if (best_ev and best_score >= 0.72) else None
 
 
+def _compute_split_confidence(
+    an_diff: Optional[float],
+    dk_diff: Optional[float],
+    runs: int,
+    drift_pct: float,
+) -> str:
+    """Оценивает согласованность и устойчивость сплитов (HIGH / MED / LOW / CONFLICT / NONE)."""
+    if an_diff is None and dk_diff is None:
+        return "NONE"
+    if an_diff is not None and dk_diff is not None:
+        if (an_diff >= 10.0 and dk_diff <= -10.0) or (dk_diff >= 10.0 and an_diff <= -10.0):
+            return "CONFLICT"
+        if an_diff >= config.BOTH_SHARP_PP and dk_diff >= config.BOTH_SHARP_PP:
+            return "HIGH"
+        if an_diff >= 5.0 and dk_diff >= 5.0:
+            return "MED"
+        if max(an_diff, dk_diff) >= config.SHARP_DIFF_PP and min(an_diff, dk_diff) >= 0.0:
+            return "MED"
+        return "LOW"
+
+    single = an_diff if an_diff is not None else dk_diff
+    if single is not None:
+        if single >= 20.0 and runs >= 3 and drift_pct <= -1.5:
+            return "HIGH"
+        if single >= config.SHARP_DIFF_PP:
+            return "MED"
+    return "LOW"
+
+
+def _detect_match_disagreements(match_rows: List[dict]) -> set:
+    """
+    Выявляет расхождения между независимыми рынками одного матча (MARKET_DISAGREEMENT):
+    1. Разница честных вероятностей между ML/1X2 и непроизводным SPREAD:0 (DNB) >= MKT_DISAGREE_PROB_PP.
+    2. Противоположный дрифт: ML/1X2 на сторону 1(или 2) сильно падает (<= -4%), пока SPREAD на ту же сторону растёт (>= +2%), и наоборот.
+    Возвращает множество (market, side) с обнаруженным расхождением.
+    """
+    flagged = set()
+    by_mkt: Dict[str, Dict[str, dict]] = {}
+    for r in match_rows:
+        by_mkt.setdefault(r["_market"], {})[r["_side"]] = r
+
+    # 1) Проверка 1X2 / ML vs SPREAD:0 (если SPREAD:0 настоящий, а не derived)
+    sp0 = by_mkt.get("SPREAD:0")
+    if sp0 and "H1(0)" in sp0 and "H2(0)" in sp0 and not sp0["H1(0)"].get("_derived"):
+        base_1x2 = by_mkt.get("1X2")
+        base_ml = by_mkt.get("ML")
+        p1_dnb_ref = None
+        if base_1x2 and "1" in base_1x2 and "2" in base_1x2:
+            p1 = base_1x2["1"]["_fair_prob"]
+            p2 = base_1x2["2"]["_fair_prob"]
+            if (p1 + p2) > 0:
+                p1_dnb_ref = p1 / (p1 + p2)
+        elif base_ml and "1" in base_ml and "2" in base_ml:
+            p1_dnb_ref = base_ml["1"]["_fair_prob"]
+
+        if p1_dnb_ref is not None:
+            p1_sp0 = sp0["H1(0)"]["_fair_prob"]
+            diff_pp = abs(p1_sp0 - p1_dnb_ref) * 100.0
+            if diff_pp >= config.MKT_DISAGREE_PROB_PP:
+                flagged.add(("SPREAD:0", "H1(0)"))
+                flagged.add(("SPREAD:0", "H2(0)"))
+                if base_1x2:
+                    flagged.add(("1X2", "1"))
+                    flagged.add(("1X2", "2"))
+                elif base_ml:
+                    flagged.add(("ML", "1"))
+                    flagged.add(("ML", "2"))
+
+    # 2) Противоположное движение ML/1X2 vs SPREAD на одну и ту же команду
+    base_mkt = "ML" if "ML" in by_mkt else ("1X2" if "1X2" in by_mkt else None)
+    if base_mkt:
+        for team_idx, sp_prefix in (("1", "H1("), ("2", "H2(")):
+            base_r = by_mkt[base_mkt].get(team_idx)
+            if not base_r:
+                continue
+            bd = base_r["_drift"]
+            for mkey, sides in by_mkt.items():
+                if not mkey.startswith("SPREAD:"):
+                    continue
+                for sname, sr in sides.items():
+                    if not sname.startswith(sp_prefix) or sr.get("_derived"):
+                        continue
+                    sd = sr["_drift"]
+                    if (bd <= -4.0 and sd >= 2.0) or (sd <= -4.0 and bd >= 2.0):
+                        flagged.add((base_mkt, team_idx))
+                        flagged.add((mkey, sname))
+    return flagged
+
+
+def _market_family_key(r: dict) -> tuple:
+    mid = r.get("pinnacle_matchup_id") or r["match"]
+    mkt = r["market"]
+    side = r["side"]
+    if mkt.startswith("SPREAD:"):
+        sdir = "H1" if side.startswith("H1(") else ("H2" if side.startswith("H2(") else side)
+        return (mid, "SPREAD", sdir)
+    if mkt.startswith("TOTAL:"):
+        sdir = "OVER" if side.startswith("OVER") else ("UNDER" if side.startswith("UNDER") else side)
+        return (mid, "TOTAL", sdir)
+    return (mid, mkt, side)
+
+
 def build_tables(
     pin_events: List[dict],
     fon_events: List[dict],
@@ -1521,7 +1643,14 @@ def build_tables(
     db: IceEdgeDB,
     now_iso: str,
     now_epoch: int,
-) -> Tuple[List[dict], List[dict], List[dict], int]:
+) -> Tuple[List[dict], List[dict], List[dict], List[dict], int]:
+    """
+    Возвращает (all_rows, signals, radar, splits_compare, matched_games):
+    - all_rows: вся сшитая масса (700+ матчей / 8000+ рынков)
+    - radar: широкий радар (6 корзин: EV+, SHARP_MONEY, PUBLIC_TRAP, FAV_DRIFT_UP, STEAM, MKT_DISAGREE) для Ступени 1 AI
+    - signals: строгие алерты (Telegram пуши + signals_latest.csv)
+    - splits_compare: все строки со сплитами AN/DK
+    """
     fon_by_sport: Dict[str, List[dict]] = {}
     for fe in fon_events:
         fon_by_sport.setdefault(fe["sport"], []).append(fe)
@@ -1536,6 +1665,11 @@ def build_tables(
         matched_games += 1
         match_name = f"{pe['home']} - {pe['away']}"
         ko_msk2 = config.format_display_time(pe["kickoff_dt"])
+
+        # Шаг 1: собираем все рынки этого матча целиком, чтобы видеть противоположные стороны и кросс-рынки
+        match_raw: List[dict] = []
+        by_mkt_side: Dict[Tuple[str, str], dict] = {}
+        mkt_sides_list: Dict[str, List[str]] = {}
 
         for mkey, pin_sides in pe["markets"].items():
             fon_sides = fe["markets"].get(mkey)
@@ -1558,6 +1692,7 @@ def build_tables(
 
                 pin_now = float(pinfo["odds"])
                 fair_odds = float(pinfo["fair_odds"])
+                fair_prob = float(pinfo["fair_prob"])
                 margin = float(pinfo["margin"])
 
                 pin_open, runs = db.record_and_get_open(
@@ -1585,81 +1720,238 @@ def build_tables(
                 an_diff = (an_mny - an_tkt) if (an_tkt is not None and an_mny is not None) else None
                 dk_diff = (dk_mny - dk_tkt) if (dk_tkt is not None and dk_mny is not None) else None
 
-                flags = []
-                if ev_pct is not None and config.MIN_EV_PCT <= ev_pct <= config.MAX_REALISTIC_EV_PCT:
-                    flags.append("EV+")
-                if drift_1h_pct is not None and drift_1h_pct <= config.MIN_FAST_STEAM_PCT:
-                    flags.append("FAST_STEAM")
-                if drift_pct <= config.MIN_STEAM_PCT:
-                    flags.append("STEAM")
+                rec = {
+                    "_market": mkey,
+                    "_side": side,
+                    "_derived": bool(pinfo.get("derived")),
+                    "_fair_prob": fair_prob,
+                    "_pin_open": pin_open,
+                    "_pin_now": pin_now,
+                    "_drift": drift_pct,
+                    "_drift_1h": drift_1h_pct,
+                    "_margin": margin,
+                    "_fair_odds": fair_odds,
+                    "_f_odd": float(f_odd),
+                    "_ev": ev_pct,
+                    "_an_tkt": an_tkt,
+                    "_an_mny": an_mny,
+                    "_an_diff": an_diff,
+                    "_dk_tkt": dk_tkt,
+                    "_dk_mny": dk_mny,
+                    "_dk_diff": dk_diff,
+                    "_runs": runs,
+                    "_notes": notes,
+                }
+                match_raw.append(rec)
+                by_mkt_side[(mkey, side)] = rec
+                mkt_sides_list.setdefault(mkey, []).append(side)
 
-                # FIX v1.3: RLM только на ненулевых сплитах (tkt > 0)!
-                tkt_vals = [v for v in (an_tkt, dk_tkt) if v is not None and v > 0.0]
-                if tkt_vals and min(tkt_vals) <= 35.0 and drift_pct <= -3.0:
-                    flags.append("RLM")
+        if not match_raw:
+            continue
 
-                if an_diff is not None and dk_diff is not None and an_diff >= config.BOTH_SHARP_PP and dk_diff >= config.BOTH_SHARP_PP:
-                    flags.append("BOTH_SHARP")
-                else:
-                    if an_diff is not None and an_diff >= config.SHARP_DIFF_PP:
-                        flags.append("AN_SHARP")
-                    if dk_diff is not None and dk_diff >= config.SHARP_DIFF_PP:
-                        flags.append("DK_SHARP")
+        # Кросс-рыночные расхождения внутри матча
+        disagreements = _detect_match_disagreements(match_raw)
 
-                all_rows.append({
-                    "pinnacle_matchup_id": pe["matchup_id"],
-                    "fonbet_event_id": fe["event_id"],
-                    "sport": pe["sport"],
-                    "league": pe["league"],
-                    "kickoff_utc": pe["kickoff_utc"],
-                    "kickoff_msk2": ko_msk2,
-                    "match": match_name,
-                    "market": mkey,
-                    "side": side,
-                    "pin_open": round(pin_open, 3),
-                    "pin_now": round(pin_now, 3),
-                    "pin_drift_%": round(drift_pct, 2),
-                    "pin_drift_1h_%": round(drift_1h_pct, 2) if drift_1h_pct is not None else "",
-                    "pin_margin_%": round(margin, 2),
-                    "pin_fair": round(fair_odds, 3),
-                    "fonbet_odds": round(f_odd, 3),
-                    "ev_%": round(ev_pct, 2) if ev_pct is not None else "",
-                    "an_tkt_%": f"{an_tkt:.0f}" if an_tkt is not None else "",
-                    "an_mny_%": f"{an_mny:.0f}" if an_mny is not None else "",
-                    "an_diff": f"{an_diff:+.0f}" if an_diff is not None else "",
-                    "dk_tkt_%": f"{dk_tkt:.0f}" if dk_tkt is not None else "",
-                    "dk_mny_%": f"{dk_mny:.0f}" if dk_mny is not None else "",
-                    "dk_diff": f"{dk_diff:+.0f}" if dk_diff is not None else "",
-                    "runs": runs,
-                    "signal": " | ".join(flags),
-                    "note": " | ".join(notes),
-                })
+        # Вспомогательный поиск противоположной стороны (для PUBLIC_TRAP и FAV_DRIFT_UP)
+        def _get_opposite(mkey: str, side: str) -> Optional[dict]:
+            sides = mkt_sides_list.get(mkey, [])
+            if mkey in ("ML",) or mkey.startswith("SPREAD:") or mkey.startswith("TOTAL:"):
+                others = [s for s in sides if s != side]
+                if len(others) == 1:
+                    return by_mkt_side.get((mkey, others[0]))
+            elif mkey == "1X2":
+                if side == "1":
+                    return by_mkt_side.get(("1X2", "2"))
+                if side == "2":
+                    return by_mkt_side.get(("1X2", "1"))
+            elif mkey == "DC":
+                if side == "X2":
+                    return by_mkt_side.get(("1X2", "1"))
+                if side == "1X":
+                    return by_mkt_side.get(("1X2", "2"))
+            return None
+
+        # Шаг 2: расчёт корзин, флагов, независимых подтверждений и Data Quality
+        for rec in match_raw:
+            mkey = rec["_market"]
+            side = rec["_side"]
+            ev_pct = rec["_ev"]
+            drift_pct = rec["_drift"]
+            drift_1h_pct = rec["_drift_1h"]
+            margin = rec["_margin"]
+            runs = rec["_runs"]
+            an_tkt, an_mny, an_diff = rec["_an_tkt"], rec["_an_mny"], rec["_an_diff"]
+            dk_tkt, dk_mny, dk_diff = rec["_dk_tkt"], rec["_dk_mny"], rec["_dk_diff"]
+
+            split_conf = _compute_split_confidence(an_diff, dk_diff, runs, drift_pct)
+            flags: List[str] = []
+            baskets: List[str] = []
+
+            # Корзина 1: EV+
+            has_ev_plus = ev_pct is not None and config.MIN_EV_PCT <= ev_pct <= config.MAX_REALISTIC_EV_PCT
+            if has_ev_plus:
+                flags.append("EV+")
+                baskets.append("EV+")
+
+            # Корзина 2: STEAM (разделяем EARLY_STEAM и CONFIRMED_STEAM)
+            has_early_steam = drift_1h_pct is not None and drift_1h_pct <= config.MIN_FAST_STEAM_PCT
+            has_confirmed_steam = drift_pct <= config.MIN_STEAM_PCT and (
+                runs >= 3
+                or (an_diff is not None and an_diff >= config.BOTH_SHARP_PP)
+                or (dk_diff is not None and dk_diff >= config.BOTH_SHARP_PP)
+                or (drift_1h_pct is not None and drift_1h_pct <= -2.0)
+            )
+            if has_early_steam:
+                flags.append("EARLY_STEAM")
+            if has_confirmed_steam:
+                flags.append("CONFIRMED_STEAM")
+            elif drift_pct <= config.MIN_STEAM_PCT:
+                flags.append("STEAM")
+            if has_early_steam or has_confirmed_steam or drift_pct <= config.MIN_STEAM_PCT:
+                baskets.append("STEAM")
+
+            # RLM (классический)
+            tkt_vals = [v for v in (an_tkt, dk_tkt) if v is not None and v > 0.0]
+            has_rlm = bool(tkt_vals and min(tkt_vals) <= 35.0 and drift_pct <= -3.0)
+            if has_rlm:
+                flags.append("RLM")
+
+            # Корзина 3: SHARP_MONEY (занос денег даже при drift == 0%!)
+            has_both_sharp = (
+                an_diff is not None and dk_diff is not None
+                and an_diff >= config.BOTH_SHARP_PP and dk_diff >= config.BOTH_SHARP_PP
+            )
+            has_an_sharp = an_diff is not None and an_diff >= config.SHARP_DIFF_PP
+            has_dk_sharp = dk_diff is not None and dk_diff >= config.SHARP_DIFF_PP
+            if has_both_sharp:
+                flags.append("BOTH_SHARP")
+                baskets.append("SHARP_MONEY")
+            else:
+                if has_an_sharp:
+                    flags.append("AN_SHARP")
+                if has_dk_sharp:
+                    flags.append("DK_SHARP")
+                if has_an_sharp or has_dk_sharp:
+                    baskets.append("SHARP_MONEY")
+
+            # Корзина 4: PUBLIC_TRAP (игра ПРОТИВ перегретой толпы на противоположной стороне)
+            opp = _get_opposite(mkey, side)
+            has_public_trap = False
+            if opp is not None:
+                opp_tkt_vals = [v for v in (opp["_an_tkt"], opp["_dk_tkt"]) if v is not None and v > 0.0]
+                opp_diff_vals = [v for v in (opp["_an_diff"], opp["_dk_diff"]) if v is not None]
+                opp_overloaded = bool(opp_tkt_vals and max(opp_tkt_vals) >= config.PUBLIC_TRAP_MIN_TKT)
+                if opp_overloaded:
+                    money_fading_crowd = bool(opp_diff_vals and min(opp_diff_vals) <= config.PUBLIC_TRAP_DIFF_PP)
+                    book_resisting = (opp["_drift"] >= 1.5) or (runs >= 3 and opp["_drift"] >= 0.0 and drift_pct <= -1.0)
+                    if money_fading_crowd or book_resisting:
+                        has_public_trap = True
+                        flags.append("PUBLIC_TRAP")
+                        baskets.append("PUBLIC_TRAP")
+
+            # Корзина 5: FAV_DRIFT_UP (контрарный сигнал для видов спорта БЕЗ сплитов — теннис, КХЛ, кубки, киберспорт)
+            has_fav_drift_up = False
+            if opp is not None:
+                opp_open = opp["_pin_open"]
+                opp_dr = opp["_drift"]
+                opp_dr1h = opp["_drift_1h"]
+                if config.FAV_OPEN_MIN_ODDS <= opp_open <= config.FAV_OPEN_MAX_ODDS:
+                    if opp_dr >= config.FAV_DRIFT_UP_MIN_PCT or (opp_dr1h is not None and opp_dr1h >= config.FAV_DRIFT_UP_1H_PCT):
+                        has_fav_drift_up = True
+                        flags.append("FAV_DRIFT_UP")
+                        baskets.append("FAV_DRIFT_UP")
+
+            # Корзина 6: MKT_DISAGREE (расхождение рынков внутри матча)
+            has_mkt_disagree = (mkey, side) in disagreements
+            if has_mkt_disagree:
+                flags.append("MKT_DISAGREE")
+                baskets.append("MKT_DISAGREE")
+
+            # Независимые подтверждения (0..4 — исключает двойной счёт пересекающихся флагов!)
+            p_price = 1 if (ev_pct is not None and ev_pct >= 1.5 and margin <= 5.5) else 0
+            p_flow = 1 if (has_early_steam or has_confirmed_steam or has_fav_drift_up) else 0
+            p_splits = 1 if (split_conf in ("HIGH", "MED") or has_rlm or has_public_trap) else 0
+            p_cross = 1 if (has_mkt_disagree or has_both_sharp) else 0
+            confirmations = p_price + p_flow + p_splits + p_cross
+
+            # Data Quality Score (0..100)
+            dq = 40
+            if margin <= 3.5:
+                dq += 20
+            elif margin <= 5.0:
+                dq += 12
+            elif margin > 6.0:
+                dq -= 8
+
+            if runs >= 4:
+                dq += 15
+            elif runs >= 2:
+                dq += 8
+
+            if split_conf == "HIGH":
+                dq += 15
+            elif split_conf == "MED":
+                dq += 8
+            elif split_conf == "CONFLICT":
+                dq -= 15
+
+            dq += confirmations * 5
+            dq = max(0, min(100, dq))
+
+            all_rows.append({
+                "pinnacle_matchup_id": pe["matchup_id"],
+                "fonbet_event_id": fe["event_id"],
+                "sport": pe["sport"],
+                "league": pe["league"],
+                "kickoff_utc": pe["kickoff_utc"],
+                "kickoff_msk2": ko_msk2,
+                "match": match_name,
+                "market": mkey,
+                "side": side,
+                "pin_open": round(rec["_pin_open"], 3),
+                "pin_now": round(rec["_pin_now"], 3),
+                "pin_drift_%": round(drift_pct, 2),
+                "pin_drift_1h_%": round(drift_1h_pct, 2) if drift_1h_pct is not None else "",
+                "pin_margin_%": round(margin, 2),
+                "pin_fair": round(rec["_fair_odds"], 3),
+                "fonbet_odds": round(rec["_f_odd"], 3),
+                "ev_%": round(ev_pct, 2) if ev_pct is not None else "",
+                "an_tkt_%": f"{an_tkt:.0f}" if an_tkt is not None else "",
+                "an_mny_%": f"{an_mny:.0f}" if an_mny is not None else "",
+                "an_diff": f"{an_diff:+.0f}" if an_diff is not None else "",
+                "dk_tkt_%": f"{dk_tkt:.0f}" if dk_tkt is not None else "",
+                "dk_mny_%": f"{dk_mny:.0f}" if dk_mny is not None else "",
+                "dk_diff": f"{dk_diff:+.0f}" if dk_diff is not None else "",
+                "split_conf": split_conf,
+                "baskets": " | ".join(baskets),
+                "confirmations": confirmations,
+                "data_quality": dq,
+                "runs": runs,
+                "signal": " | ".join(flags),
+                "note": " | ".join(rec["_notes"]),
+            })
 
     def _sort_key(r: dict):
-        ev_val = r["ev_%"] if isinstance(r["ev_%"], (int, float)) else -999.0
-        has_fast = 1 if "FAST_STEAM" in r["signal"] else 0
-        has_both = 1 if "BOTH_SHARP" in r["signal"] else 0
-        return (1 if r["note"] != "CHECK_MKT" else 0, ev_val, has_fast, has_both, -r["pin_drift_%"])
+        ev_val = r["ev_%"] if isinstance(r["ev_%"], (int, float)) else -5.0
+        return (
+            1 if r["note"] != "CHECK_MKT" else 0,
+            r["confirmations"],
+            1 if "EV+" in r["baskets"] else 0,
+            r["data_quality"],
+            ev_val,
+            -r["pin_drift_%"],
+        )
 
     all_rows.sort(key=_sort_key, reverse=True)
 
-    # FIX v1.3.1: чистый фильтр + дедупликация соседних линий одного типа в одном матче
-    # (например, оставляем только лучшую фору H2(+6.5) вместо +6.5 и +5.5 подряд,
-    #  но сохраняем разные типы рынков: фора + тотал + ML)
-    def _market_family_key(r: dict) -> tuple:
-        mid = r.get("pinnacle_matchup_id") or r["match"]
-        mkt = r["market"]
-        side = r["side"]
-        if mkt.startswith("SPREAD:"):
-            sdir = "H1" if side.startswith("H1(") else ("H2" if side.startswith("H2(") else side)
-            return (mid, "SPREAD", sdir)
-        if mkt.startswith("TOTAL:"):
-            sdir = "OVER" if side.startswith("OVER") else ("UNDER" if side.startswith("UNDER") else side)
-            return (mid, "TOTAL", sdir)
-        return (mid, mkt, side)
-
+    # Строгие сигналы (signals_latest.csv + Telegram пуши/карточки)
     signals: List[dict] = []
-    seen_families = set()
+    seen_sig_families = set()
+
+    # Широкий радар для Ступени 1 AI (radar_latest.csv — включает биг-маркеты NBA/NHL/Топ-5/Теннис/КХЛ!)
+    radar: List[dict] = []
+    seen_radar_families = set()
+
     for r in all_rows:
         if r["note"] == "CHECK_MKT":
             continue
@@ -1670,43 +1962,97 @@ def build_tables(
             continue
 
         sig_txt = r["signal"]
+        baskets_txt = r["baskets"]
         ev_val = r["ev_%"]
         ev_is_num = isinstance(ev_val, (int, float))
+
+        # 1) Попадание в широкий радар (любая из 6 корзин при EV >= RADAR_MIN_EV (-5.5%) или OT_vs_REG)
+        if baskets_txt and ((not ev_is_num) or float(ev_val) >= config.RADAR_MIN_EV):
+            # Отбрасываем одиночный конфликтный сплит без других оснований
+            if not (baskets_txt == "SHARP_MONEY" and r["split_conf"] == "CONFLICT"):
+                fkey = _market_family_key(r)
+                if fkey not in seen_radar_families:
+                    seen_radar_families.add(fkey)
+                    radar.append(r)
+
+        # 2) Попадание в строгие сигналы (Telegram)
         ev_ok_steam = (not ev_is_num) or (float(ev_val) >= config.STEAM_RLM_MIN_EV)
         ev_ok_both = (not ev_is_num) or (float(ev_val) >= config.BOTH_SHARP_MIN_EV)
+        ev_ok_contrarian = (not ev_is_num) or (float(ev_val) >= config.CONTRARIAN_SIGNAL_MIN_EV)
 
-        if (
+        is_strict = (
             "EV+" in sig_txt
-            or (("FAST_STEAM" in sig_txt or "STEAM" in sig_txt or "RLM" in sig_txt) and ev_ok_steam)
+            or (("EARLY_STEAM" in sig_txt or "CONFIRMED_STEAM" in sig_txt or "STEAM" in sig_txt or "RLM" in sig_txt) and ev_ok_steam)
             or ("BOTH_SHARP" in sig_txt and ev_ok_both)
-        ):
+            or (("PUBLIC_TRAP" in baskets_txt or "FAV_DRIFT_UP" in baskets_txt) and r["confirmations"] >= 2 and ev_ok_contrarian)
+        )
+        if is_strict:
             fkey = _market_family_key(r)
-            if fkey in seen_families:
-                continue
-            seen_families.add(fkey)
-            signals.append(r)
+            if fkey not in seen_sig_families:
+                seen_sig_families.add(fkey)
+                signals.append(r)
 
     splits_compare = [
         r for r in all_rows
         if (r["an_tkt_%"] != "" or r["dk_tkt_%"] != "")
         and config.MIN_ODDS <= r["fonbet_odds"] <= config.MAX_ODDS
     ]
-    return all_rows, signals, splits_compare, matched_games
+    return all_rows, signals, radar, splits_compare, matched_games
 
 
 def _save_csv(path: str, rows: List[dict]):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+    # Чистый utf-8 без BOM — убирает артефакт ï»¿sport в Excel/мобильных просмотрщиках
+    with open(path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
 
+def export_sport_slate(preset_key: str, out_dir: str) -> Tuple[Optional[str], int, str]:
+    """
+    Экспортирует из full_matched_latest.csv всю массу ('all' -> .zip) или
+    полный срез по выбранному спорту/лиге ('tennis', 'soccer', 'nba', 'nhl', 'khl', 'esports', ...).
+    Возвращает (path_to_file, row_count, human_label).
+    """
+    key = (preset_key or "all").strip().lower()
+    full_csv = os.path.join(out_dir, "full_matched_latest.csv")
+    if not os.path.exists(full_csv):
+        return None, 0, key
+
+    if key == "all":
+        zip_path = os.path.join(out_dir, "full_matched_latest.zip")
+        row_cnt = 0
+        with open(full_csv, "r", encoding="utf-8", newline="") as f:
+            row_cnt = max(0, sum(1 for _ in f) - 1)
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(full_csv, arcname="full_matched_latest.csv")
+        return zip_path, row_cnt, "Вся масса (все виды спорта)"
+
+    if key in SLATE_PRESETS:
+        label, sp_filter, lg_keywords = SLATE_PRESETS[key]
+    else:
+        label, sp_filter, lg_keywords = f"Фильтр: {key}", None, (key,)
+
+    filtered: List[dict] = []
+    with open(full_csv, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            sp = (row.get("sport") or "").lower()
+            lg = (row.get("league") or "").lower()
+            if sp_filter and sp != sp_filter:
+                continue
+            if lg_keywords and not any(kw in lg or kw in sp for kw in lg_keywords):
+                continue
+            filtered.append(row)
+
+    safe_key = re.sub(r"[^a-z0-9_]+", "_", key)
+    dst_csv = os.path.join(out_dir, f"slate_{safe_key}_latest.csv")
+    _save_csv(dst_csv, filtered)
+    return dst_csv, len(filtered), label
+
+
 def group_signals_by_match(signals: List[dict]) -> List[Tuple[dict, List[dict]]]:
-    """
-    Группирует отсортированные сигналы по матчам: 1 матч -> (главный сигнал, [остальные рынки матча]).
-    Порядок матчей сохраняется по силе их главного сигнала.
-    """
     order: List[str] = []
     buckets: Dict[str, List[dict]] = {}
     for s in signals:
@@ -1730,6 +2076,7 @@ def run_full_scan(db: IceEdgeDB) -> dict:
 
     pin_events = fetch_pinnacle_all(now_utc, max_utc)
     clv_updated = db.update_clv_from_pinnacle(pin_events, now_utc)
+    journal_clv_updated = db.update_journal_from_pinnacle(pin_events, now_utc, now_epoch)
 
     an_records = fetch_action_network_all(now_utc)
     dk_records = fetch_draftkings_all()
@@ -1738,11 +2085,10 @@ def run_full_scan(db: IceEdgeDB) -> dict:
     cutoff = (now_utc - dt.timedelta(days=3)).strftime("%Y-%m-%d %H:%M")
     db.cleanup_old(cutoff, now_epoch)
 
-    all_rows, signals, splits_compare, matched_games = build_tables(
+    all_rows, signals, radar, splits_compare, matched_games = build_tables(
         pin_events, fon_events, an_records, dk_records, db, now_iso, now_epoch
     )
 
-    # FIX v1.3: защита от перезаписи рабочих файлов при сетевом сбое
     if matched_games == 0:
         raise RuntimeError(
             f"Сшито 0 матчей (Pinnacle={len(pin_events)}, Фонбет={len(fon_events)}). "
@@ -1750,13 +2096,17 @@ def run_full_scan(db: IceEdgeDB) -> dict:
         )
 
     stored_signals = db.replace_latest_signals(signals, now_iso)
+    journal_logged = db.log_journal_entries(radar, now_iso, now_epoch)
     db.set_meta("last_scan_utc", now_iso)
     db.set_meta("last_scan_matched", str(matched_games))
+    db.set_meta("last_radar_count", str(len(radar)))
 
     sig_latest = os.path.join(config.OUT_DIR, "signals_latest.csv")
+    radar_latest = os.path.join(config.OUT_DIR, "radar_latest.csv")
     cmp_latest = os.path.join(config.OUT_DIR, "splits_compare_latest.csv")
     full_latest = os.path.join(config.OUT_DIR, "full_matched_latest.csv")
     _save_csv(sig_latest, signals)
+    _save_csv(radar_latest, radar)
     _save_csv(cmp_latest, splits_compare)
     _save_csv(full_latest, all_rows)
 
@@ -1779,10 +2129,15 @@ def run_full_scan(db: IceEdgeDB) -> dict:
         "total_markets": len(all_rows),
         "esports_markets": esports_matched,
         "signals_count": len(stored_signals),
+        "radar_count": len(radar),
         "unique_matches_count": len(grouped_matches),
         "clv_updated": clv_updated,
+        "journal_logged": journal_logged,
+        "journal_clv_updated": journal_clv_updated,
         "signals": stored_signals,
+        "radar": radar,
         "new_alerts": new_alerts,
         "signals_csv": sig_latest,
+        "radar_csv": radar_latest,
         "splits_csv": cmp_latest,
     }

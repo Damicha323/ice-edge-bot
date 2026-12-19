@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ICE-EDGE Telegram Bot v1.3 (Engine v4.3 — Railway 24/7 + Esports + МСК+2).
+ICE-EDGE Telegram Bot v1.4 (Engine v4.4 — Two-Stage Radar + Signal Journal + Slate Export + МСК+2).
 
-Новое в v1.3:
-- Киберспорт (CS2, Dota 2, LoL, Valorant и др.) с защитой от виртуальных симуляторов.
-- Все даты и время в боте, CSV и дайджесте — в МСК+2 (UTC+5).
-- Защита от пустых сканов: при сбое сети прошлые сигналы и CSV не затираются.
-- Детектор drift_1h_% (FAST_STEAM за последний час) + фильтр цены для STEAM/RLM/BOTH_SHARP.
-- Команда /health — мгновенная диагностика 4 источников и прокси на Railway.
-- Команда /backup — выгрузка резервной копии SQLite базы прямо в Telegram.
+Новое в v1.4:
+- Поднят MIN_ODDS = 1.65 (убирает «тяжёлые» короткие кэфы).
+- Двухступенчатый радар (6 корзин): EV+, SHARP_MONEY, PUBLIC_TRAP (против толпы),
+  FAV_DRIFT_UP (контрарный для тенниса/КХЛ/кубков), EARLY_STEAM / CONFIRMED_STEAM и MKT_DISAGREE.
+- Оценка качества сигнала: независимые подтверждения (confirmations 0..4), DATA_QUALITY (0..100)
+  и SPLIT_CONFIDENCE (HIGH/MED/LOW/CONFLICT).
+- Авто-журнал signal_journal: фиксирует каждый сигнал радара, дописывает кэф через 1ч,
+  закрывающий CLV и реальный исход матча (авто-доказательство эффективности корзин).
+- Выгрузка полной массы и срезов по видам спорта в 1 клик (📤 Экспорт для AI или /export tennis|soccer|nba|nhl|khl|esports|all|log).
 """
 
 import asyncio
@@ -42,7 +44,7 @@ from aiogram.types import (
 
 import config
 from db import IceEdgeDB
-from scanner import group_signals_by_match, run_full_scan, run_health_check
+from scanner import export_sport_slate, group_signals_by_match, run_full_scan, run_health_check
 from settler import auto_settle_pending
 import sheets_sync
 
@@ -103,6 +105,7 @@ def fmt_signal_card(s: dict, extras: Optional[List[dict]] = None) -> str:
     an_m = s.get("an_mny") if "an_mny" in s else s.get("an_mny_%")
     dk_t = s.get("dk_tkt") if "dk_tkt" in s else s.get("dk_tkt_%")
     dk_m = s.get("dk_mny") if "dk_mny" in s else s.get("dk_mny_%")
+    sconf = str(s.get("split_conf") or "NONE")
 
     split_parts = []
     if an_t not in (None, "") and an_m not in (None, ""):
@@ -111,16 +114,17 @@ def fmt_signal_card(s: dict, extras: Optional[List[dict]] = None) -> str:
     if dk_t not in (None, "") and dk_m not in (None, ""):
         diff = float(dk_m) - float(dk_t)
         split_parts.append(f"DK {float(dk_t):.0f}/{float(dk_m):.0f} ({diff:+.0f})")
-    splits_line = f"\n📊 Сплиты: {' | '.join(split_parts)}" if split_parts else ""
+    sconf_badge = f" [{sconf}]" if sconf not in ("", "NONE") else ""
+    splits_line = f"\n📊 Сплиты: {' | '.join(split_parts)}{sconf_badge}" if split_parts else ""
 
     extras_line = ""
     if extras:
         ex_parts = []
         for ex in extras[:3]:
             ex_ev = ex.get("ev_pct") if "ev_pct" in ex else ex.get("ev_%")
-            ex_ev_s = f" {float(ex_ev):+.1f}%" if isinstance(ex_ev, (int, float)) else ""
+            ex_ev_s = f"{float(ex_ev):+.1f}%" if isinstance(ex_ev, (int, float)) else "OT/REG"
             ex_lbl = html.escape(_short_market_label(ex))
-            ex_parts.append(f"{ex_lbl} @ {float(ex['fonbet_odds']):.2f} ({ex_ev_s.strip() or 'OT/REG'})")
+            ex_parts.append(f"{ex_lbl} @ {float(ex['fonbet_odds']):.2f} ({ex_ev_s})")
         more = f" (+{len(extras) - 3})" if len(extras) > 3 else ""
         extras_line = f"\n📎 Ещё в матче: {' | '.join(ex_parts)}{more}"
 
@@ -136,12 +140,15 @@ def fmt_signal_card(s: dict, extras: Optional[List[dict]] = None) -> str:
     pin_fair = float(s.get("pin_fair") or 0)
     fon = float(s.get("fonbet_odds") or 0)
     margin = float(s.get("pin_margin_pct") if "pin_margin_pct" in s else s.get("pin_margin_%") or 0)
+    dq = int(s.get("data_quality") or 50)
+    confs = int(s.get("confirmations") or 0)
 
     return (
         f"🎯 <b>[{str(s['sport']).upper()}]</b> {league}\n"
         f"🏟 <b>{match_name}</b> ({ko_disp} {config.DISPLAY_TZ_LABEL})\n"
         f"👉 Ставка: <b>{side}</b> @ <b>{fon:.2f}</b> (Фонбет)\n"
-        f"📈 Pin: {pin_now:.2f} (fair {pin_fair:.2f}, маржа {margin:.1f}%) | EV: {ev_str} | Дрифт: {drift_str}{d1h_str}"
+        f"📈 Pin: {pin_now:.2f} (fair {pin_fair:.2f}, маржа {margin:.1f}%) | EV: {ev_str} | Дрифт: {drift_str}{d1h_str}\n"
+        f"🛡 Качество: <b>DQ {dq}/100</b> | Подтв.: <b>{confs}/4</b>"
         f"{splits_line}"
         f"{extras_line}\n"
         f"🏷 <code>{sig_tags}{note_str}</code>"
@@ -179,6 +186,29 @@ def pending_bet_kb(bet_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
+def export_slate_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📦 Вся масса (.zip)", callback_data="slate:all"),
+            InlineKeyboardButton(text="📈 Журнал CLV (CSV)", callback_data="slate:log"),
+        ],
+        [
+            InlineKeyboardButton(text="⚽ Футбол", callback_data="slate:soccer"),
+            InlineKeyboardButton(text="🎾 Теннис", callback_data="slate:tennis"),
+            InlineKeyboardButton(text="🎮 Киберспорт", callback_data="slate:esports"),
+        ],
+        [
+            InlineKeyboardButton(text="🏀 NBA", callback_data="slate:nba"),
+            InlineKeyboardButton(text="🏒 NHL", callback_data="slate:nhl"),
+            InlineKeyboardButton(text="🏒 КХЛ", callback_data="slate:khl"),
+        ],
+        [
+            InlineKeyboardButton(text="🏀 Весь баскет", callback_data="slate:basketball"),
+            InlineKeyboardButton(text="🏒 Весь хоккей", callback_data="slate:hockey"),
+        ],
+    ])
+
+
 # ============================================================================
 # КОМАНДЫ И ОБРАБОТЧИКИ
 # ============================================================================
@@ -192,21 +222,23 @@ async def cmd_start(message: Message):
     last_scan_raw = db.get_meta("last_scan_utc", "")
     last_scan_disp = f"{config.format_display_time(last_scan_raw)} {config.DISPLAY_TZ_LABEL}" if last_scan_raw else "ещё не было"
     pending_cnt = len(db.get_pending_bets())
+    radar_cnt = db.get_meta("last_radar_count", "0")
     gs_status = "подключена ✅" if sheets_sync.is_enabled() else "выключена (SQLite)"
 
     text = (
-        "⚡ <b>ICE-EDGE Bot v1.3.1 (Engine v4.3 · Railway 24/7)</b>\n\n"
+        "⚡ <b>ICE-EDGE Bot v1.4 (Engine v4.4 · Two-Stage Radar · Railway 24/7)</b>\n\n"
         f"• Твой ID: <code>{message.from_user.id}</code>\n"
-        f"• Время выдачи: <b>{config.DISPLAY_TZ_LABEL}</b> (UTC+{config.DISPLAY_TZ_OFFSET_HOURS})\n"
+        f"• Время выдачи: <b>{config.DISPLAY_TZ_LABEL}</b> (UTC+{config.DISPLAY_TZ_OFFSET_HOURS}) | Мин. кэф: <b>{config.MIN_ODDS:.2f}</b>\n"
         f"• Дисциплины ({len(config.ENABLED_SPORTS)}): <code>{', '.join(config.ENABLED_SPORTS)}</code>\n"
-        f"• Автоскан: каждые <b>{config.SCAN_INTERVAL_MIN} мин</b> (последний: {last_scan_disp})\n"
+        f"• Автоскан: каждые <b>{config.SCAN_INTERVAL_MIN} мин</b> (последний: {last_scan_disp}, в радаре: {radar_cnt})\n"
         f"• Авто-расчёт: каждые <b>{config.SETTLE_INTERVAL_MIN} мин</b> | В игре: <b>{pending_cnt}</b>\n"
         f"• Google Таблица: {gs_status}\n\n"
-        "<b>Служебные команды:</b>\n"
-        "• <code>/health</code> — тест всех 4 источников и прокси (для Railway)\n"
-        "• <code>/backup</code> — скачать копию базы <code>ice_edge.db</code>\n"
-        "• <code>/track</code> — добавить ставку вручную\n"
-        "• <code>/export</code> — выгрузить пакет (CSV + Feedback Digest) для AI"
+        "<b>Команды v1.4:</b>\n"
+        "• <code>/export</code> — базовый AI-пакет (Дайджест + Радар 6 корзин + Сигналы + кнопки срезов)\n"
+        "• <code>/export tennis</code> (или <code>soccer</code>, <code>nba</code>, <code>nhl</code>, <code>khl</code>, <code>esports</code>, <code>all</code>, <code>log</code>) — выгрузка полной массы нужного спорта\n"
+        "• <code>/health</code> — диагностика 4 источников и хранилища\n"
+        "• <code>/backup</code> — скачать копию <code>ice_edge.db</code>\n"
+        "• <code>/track</code> — добавить ставку вручную"
     )
     await message.answer(text, reply_markup=MAIN_KB)
 
@@ -218,9 +250,10 @@ async def cmd_health(message: Message):
     msg = await message.answer("🩺 Проверяю связь со всеми 4 источниками...")
     checks = await asyncio.to_thread(run_health_check)
     lines = [
-        "🩺 <b>Диагностика источников ICE-EDGE v1.3.1</b>",
+        "🩺 <b>Диагностика источников ICE-EDGE v1.4</b>",
         f"• PROXY_FOREIGN: <code>{'ON' if config.PROXY_FOREIGN else 'direct'}</code>",
         f"• PROXY_FONBET: <code>{'ON' if config.PROXY_FONBET else 'direct'}</code>",
+        f"• MIN_ODDS: <code>{config.MIN_ODDS:.2f}</code> | RADAR_MIN_EV: <code>{config.RADAR_MIN_EV:+.1f}%</code>",
         f"• Хранилище: <code>{html.escape(config.DB_PATH)}</code>",
         "",
     ]
@@ -270,7 +303,8 @@ async def cmd_scan(message: Message):
         f"• Pinnacle: {res['pinnacle_games']} | Фонбет: {res['fonbet_games']}\n"
         f"• Сплиты AN: {res['an_games']} | DK: {res['dk_games']}\n"
         f"• Сшито матчей: <b>{res['matched_games']}</b> ({res['total_markets']} рынков, киберспорт: {res['esports_markets']})\n"
-        f"• Чистых сигналов: <b>{res['signals_count']}</b> (матчей: <b>{res['unique_matches_count']}</b>) | Обновлено CLV: {res['clv_updated']}"
+        f"• Строгих сигналов: <b>{res['signals_count']}</b> (матчей: <b>{res['unique_matches_count']}</b>) | В радаре (6 корзин): <b>{res['radar_count']}</b>\n"
+        f"• Обновлено CLV: трекер {res['clv_updated']} / журнал {res['journal_clv_updated']} (+{res['journal_logged']} нов.)"
     )
     await wait_msg.edit_text(summary)
 
@@ -284,7 +318,7 @@ async def cmd_scan(message: Message):
         if len(grouped) > 5:
             await message.answer(
                 f"Показаны Топ-5 матчей из {len(grouped)} ({res['signals_count']} рынков). "
-                "Жми <b>🎯 Сигналы</b> для полного списка или <b>📤 Экспорт для AI</b> для CSV."
+                "Жми <b>🎯 Сигналы</b> для списка или <b>📤 Экспорт для AI</b> для полного радара."
             )
 
 
@@ -300,7 +334,7 @@ async def _send_signals_page(target, page: int = 0, edit: bool = False):
     per_page = 5
     total = db.count_latest_signals()
     if total == 0:
-        txt = "📭 Чистых сигналов по текущим фильтрам нет. Нажми <b>📡 Скан сейчас</b>."
+        txt = "📭 Строгих сигналов по текущим фильтрам нет. Проверь <b>📤 Экспорт для AI</b> (там широкий радар на 6 корзин) или нажми <b>📡 Скан сейчас</b>."
         if edit:
             await target.edit_text(txt)
         else:
@@ -313,7 +347,7 @@ async def _send_signals_page(target, page: int = 0, edit: bool = False):
 
     lines = [
         f"🎯 <b>Сигналы (стр. {page + 1}/{pages}, всего {total})</b>\n"
-        f"<i>Срез: {last_ts} {config.DISPLAY_TZ_LABEL}</i>\n"
+        f"<i>Срез: {last_ts} {config.DISPLAY_TZ_LABEL} | Мин. кэф: {config.MIN_ODDS:.2f}</i>\n"
     ]
     buttons = []
     for s in sigs:
@@ -322,12 +356,14 @@ async def _send_signals_page(target, page: int = 0, edit: bool = False):
         ko_disp = config.format_display_time(s["kickoff_utc"], "%d.%m %H:%M")
         d1h = s.get("pin_drift_1h_pct")
         d1h_txt = f", 1ч {d1h:+.1f}%" if d1h is not None and abs(d1h) >= 1.0 else ""
+        dq = int(s.get("data_quality") or 50)
+        confs = int(s.get("confirmations") or 0)
         lines.append(
             f"<b>#{s['sig_id']}</b> [{s['sport']}] ({ko_disp}) {html.escape(s['match_name'])}\n"
-            f"   👉 {html.escape(s['side'])} @ <b>{s['fonbet_odds']:.2f}</b> "
-            f"(fair {s['pin_fair']:.2f}, EV {ev_s}{d1h_txt}) · <code>{html.escape(s['signal'])}</code>"
+            f"   👉 {html.escape(_short_market_label(s))} @ <b>{s['fonbet_odds']:.2f}</b> "
+            f"(fair {s['pin_fair']:.2f}, EV {ev_s}{d1h_txt}, DQ {dq}, {confs}/4) · <code>{html.escape(s['signal'])}</code>"
         )
-        short_lbl = f"➕ #{s['sig_id']} {s['side']} @ {s['fonbet_odds']:.2f}"
+        short_lbl = f"➕ #{s['sig_id']} {_short_market_label(s)} @ {s['fonbet_odds']:.2f}"
         buttons.append([InlineKeyboardButton(text=short_lbl[:60], callback_data=f"track:{s['sig_id']}:1.0")])
 
     nav = []
@@ -377,7 +413,7 @@ async def cb_track(call: CallbackQuery):
         await call.message.answer(
             f"📌 <b>Ставка #{bet_id} зафиксирована в трекере ({stake}u)</b>\n"
             f"[{sig['sport']}] <b>{html.escape(sig['match_name'])}</b> ({ko_disp} {config.DISPLAY_TZ_LABEL})\n"
-            f"👉 {html.escape(sig['side'])} @ <b>{sig['fonbet_odds']:.2f}</b> (fair {sig['pin_fair']:.2f})\n"
+            f"👉 {html.escape(_short_market_label(sig))} @ <b>{sig['fonbet_odds']:.2f}</b> (fair {sig['pin_fair']:.2f})\n"
             f"<i>CLV и результат соберутся автоматически.</i>"
         )
     else:
@@ -395,7 +431,7 @@ async def cmd_track_manual(message: Message):
             "<code>/track sport | Home - Away | market | side | odds | stake</code>\n\n"
             "Примеры:\n"
             "<code>/track basketball | Barcelona - Virtus Bologna | SPREAD:-6.5 | H2(+6.5) | 1.92 | 1.0</code>\n"
-            "<code>/track esports | Team Spirit - Vitality | ML | 1 | 1.85 | 1.0</code>\n"
+            "<code>/track tennis | Sinner - Alcaraz | ML | 2 | 2.15 | 0.5</code>\n"
             "<code>/track hockey | Barys - Traktor | SPREAD:0 | H2(0) | 1.90 | 0.5</code>"
         )
         return
@@ -493,21 +529,23 @@ async def cmd_settle(message: Message):
     msg = await message.answer("🔄 Проверяю завершённые матчи (Фонбет Results + ESPN)...")
     async with settle_lock:
         try:
-            settled = await asyncio.to_thread(auto_settle_pending, db)
+            settled, j_settled = await asyncio.to_thread(auto_settle_pending, db)
         except Exception as exc:
             await msg.edit_text(f"❌ Ошибка проверки результатов: <code>{html.escape(str(exc))}</code>")
             return
 
     if not settled:
         pend = len(db.get_pending_bets())
+        j_txt = f"\n📈 В журнале радара авто-рассчитано: <b>{j_settled}</b>." if j_settled else ""
         await msg.edit_text(
-            f"ℹ️ Новых завершённых матчей не найдено (в игре PENDING: {pend}).\n"
+            f"ℹ️ Новых завершённых личных ставок не найдено (PENDING: {pend}).{j_txt}\n"
             "Если редкая лига не попала в фид — можно рассчитать кнопками в <b>📌 Мои ставки</b>."
         )
         return
 
     await asyncio.to_thread(sheets_sync.sync_tracked_bets, db)
-    lines = [f"🏁 <b>Рассчитано ставок: {len(settled)}</b>\n"]
+    j_txt = f" | В журнале радара: +{j_settled}" if j_settled else ""
+    lines = [f"🏁 <b>Рассчитано личных ставок: {len(settled)}{j_txt}</b>\n"]
     for b in settled:
         emoji = "✅" if b["status"] == "WIN" else ("❌" if b["status"] == "LOSS" else "♻️")
         clv_s = f"{b['clv_pct']:+.1f}%" if b["clv_pct"] is not None else "n/a"
@@ -518,40 +556,94 @@ async def cmd_settle(message: Message):
     await msg.edit_text("\n".join(lines))
 
 
+async def _send_slate_export(target_msg: Message, key: str):
+    key = (key or "all").strip().lower()
+    last_disp = config.format_display_time(db.get_meta("last_scan_utc", ""))
+
+    if key == "log":
+        j_path = os.path.join(config.OUT_DIR, "signal_journal.csv")
+        cnt = await asyncio.to_thread(db.export_journal_csv, j_path)
+        if cnt == 0:
+            await target_msg.answer("📭 Журнал сигналов пока пуст — он наполняется автоматически на каждом скане.")
+            return
+        await target_msg.answer_document(
+            FSInputFile(j_path),
+            caption=f"📈 Журнал радара: {cnt} наблюдений (CLV + исходы по корзинам)",
+        )
+        return
+
+    path, cnt, label = await asyncio.to_thread(export_sport_slate, key, config.OUT_DIR)
+    if not path:
+        await target_msg.answer("⚠️ Полная база ещё не собрана — нажми сначала <b>📡 Скан сейчас</b>.")
+        return
+    if cnt == 0:
+        await target_msg.answer(f"📭 По фильтру <b>{html.escape(label)}</b> сейчас нет сшитых матчей в окне 48 ч.")
+        return
+    await target_msg.answer_document(
+        FSInputFile(path),
+        caption=f"📂 Срез для Ступени 1 AI: {label} ({cnt} рынков · {last_disp} {config.DISPLAY_TZ_LABEL})",
+    )
+
+
 @router.message(Command("export"))
 @router.message(F.text == "📤 Экспорт для AI")
 async def cmd_export(message: Message):
     if not is_authorized(message.from_user.id):
         return
+
+    # Поддержка прямого аргумента: /export tennis, /export soccer, /export nba, /export all, /export log
+    raw_txt = (message.text or "").strip()
+    if raw_txt.startswith("/export"):
+        parts = raw_txt.split(maxsplit=1)
+        if len(parts) == 2 and parts[1].strip():
+            await _send_slate_export(message, parts[1].strip())
+            return
+
     os.makedirs(config.OUT_DIR, exist_ok=True)
     digest_path = os.path.join(config.OUT_DIR, "ai_feedback_digest.md")
     with open(digest_path, "w", encoding="utf-8") as f:
         f.write(db.build_feedback_digest())
 
+    radar_csv = os.path.join(config.OUT_DIR, "radar_latest.csv")
     sig_csv = os.path.join(config.OUT_DIR, "signals_latest.csv")
-    cmp_csv = os.path.join(config.OUT_DIR, "splits_compare_latest.csv")
     last_disp = config.format_display_time(db.get_meta("last_scan_utc", ""))
 
     await message.answer(
-        f"📤 <b>Пакет для полуавтомат-анализа готов ({config.DISPLAY_TZ_LABEL}).</b>\n"
-        "Закинь файлы в чат с AI — там свежие сигналы, часовые дрифты и статистика прошлых прогнозов:"
+        f"📤 <b>Двухступенчатый пакет для AI готов ({config.DISPLAY_TZ_LABEL}).</b>\n"
+        "Закинь <b>radar_latest.csv</b> + <b>ai_feedback_digest.md</b> в чат (там все 6 корзин, включая биг-маркеты, PUBLIC_TRAP, SHARP_MONEY и Data Quality):"
     )
     await message.answer_document(
         FSInputFile(digest_path),
-        caption="1/2 📊 Статистика прошлых прогнозов (Feedback Digest)",
+        caption="1/3 📊 Статистика трекера + Авто-журнал корзин (Feedback Digest)",
     )
+    if os.path.exists(radar_csv):
+        await message.answer_document(
+            FSInputFile(radar_csv),
+            caption=f"2/3 📡 Широкий радар (6 корзин · {last_disp} {config.DISPLAY_TZ_LABEL})",
+        )
     if os.path.exists(sig_csv):
         await message.answer_document(
             FSInputFile(sig_csv),
-            caption=f"2/2 🎯 Чистые сигналы ({last_disp} {config.DISPLAY_TZ_LABEL})",
+            caption=f"3/3 🎯 Строгие сигналы ({last_disp} {config.DISPLAY_TZ_LABEL})",
         )
     else:
-        await message.answer("⚠️ Файл signals_latest.csv ещё не создан — нажми <b>📡 Скан сейчас</b>.")
-    if os.path.exists(cmp_csv) and os.path.getsize(cmp_csv) > 250:
-        await message.answer_document(
-            FSInputFile(cmp_csv),
-            caption="📎 Бонус: сравнение Action Network vs DraftKings по всем сшитым матчам",
-        )
+        await message.answer("⚠️ Файлы скана ещё не созданы — нажми <b>📡 Скан сейчас</b>.")
+
+    await message.answer(
+        "🔎 <b>Нужен разбор конкретного вида спорта или вся масса (700+ матчей)?</b>\n"
+        "Нажми кнопку ниже — пришлю полный срез без обрезки по EV:",
+        reply_markup=export_slate_kb(),
+    )
+
+
+@router.callback_query(F.data.startswith("slate:"))
+async def cb_slate_export(call: CallbackQuery):
+    if not is_authorized(call.from_user.id):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    key = call.data.split(":", 1)[1]
+    await call.answer("Готовлю файл...")
+    await _send_slate_export(call.message, key)
 
 
 # ============================================================================
@@ -567,9 +659,9 @@ async def background_scan_loop(bot: Bot):
                 logger.info("Running scheduled scan...")
                 res = await asyncio.to_thread(run_full_scan, db)
                 logger.info(
-                    "Scan done: matched=%d, signals=%d, esports=%d, new_alerts=%d, clv_updated=%d",
-                    res["matched_games"], res["signals_count"], res["esports_markets"],
-                    len(res["new_alerts"]), res["clv_updated"],
+                    "Scan done: matched=%d, signals=%d, radar=%d, esports=%d, alerts=%d, j_logged=%d",
+                    res["matched_games"], res["signals_count"], res["radar_count"],
+                    res["esports_markets"], len(res["new_alerts"]), res["journal_logged"],
                 )
             if res["new_alerts"]:
                 chat_ids = get_notify_chat_ids()
@@ -588,7 +680,6 @@ async def background_scan_loop(bot: Bot):
                             logger.warning("Push failed to %s: %s", cid, send_err)
         except Exception as exc:
             logger.error("Background scan error: %s", exc)
-            # Не спамим — уведомляем о сбое не чаще раза в 2 часа
             now_m = time.monotonic()
             if now_m - last_error_notify_ts > 7200:
                 last_error_notify_ts = now_m
@@ -610,7 +701,9 @@ async def background_settle_loop(bot: Bot):
     while True:
         try:
             async with settle_lock:
-                settled = await asyncio.to_thread(auto_settle_pending, db)
+                settled, j_settled = await asyncio.to_thread(auto_settle_pending, db)
+            if j_settled:
+                logger.info("Background settle: journal entries settled=%d", j_settled)
             if settled:
                 await asyncio.to_thread(sheets_sync.sync_tracked_bets, db)
                 chat_ids = get_notify_chat_ids()
@@ -635,8 +728,6 @@ async def background_settle_loop(bot: Bot):
 
 
 class IPv4AiohttpSession(AiohttpSession):
-    """AiohttpSession с принудительным IPv4 (убирает таймауты на IPv4-туннелях и контейнерах)."""
-
     def __init__(self, proxy: Optional[str] = None, **kwargs):
         super().__init__(proxy=proxy, **kwargs)
         self._connector_init["family"] = socket.AF_INET
@@ -689,8 +780,8 @@ async def main():
 
     tg_proxy = resolve_telegram_proxy()
     logger.info(
-        "Запуск ICE-EDGE Bot v1.3.1 (DB=%s, TZ=%s, TG proxy=%s)",
-        config.DB_PATH, config.DISPLAY_TZ_LABEL, tg_proxy or "direct",
+        "Запуск ICE-EDGE Bot v1.4 (DB=%s, TZ=%s, MIN_ODDS=%.2f, TG proxy=%s)",
+        config.DB_PATH, config.DISPLAY_TZ_LABEL, config.MIN_ODDS, tg_proxy or "direct",
     )
 
     ok = await asyncio.to_thread(preflight_telegram_check, tg_proxy)

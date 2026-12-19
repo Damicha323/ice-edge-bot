@@ -244,91 +244,112 @@ def grade_bet(
     return None
 
 
-def auto_settle_pending(db: IceEdgeDB) -> List[dict]:
-    pending = db.get_pending_bets()
-    if not pending:
-        return []
+def _resolve_match_score(
+    item: dict,
+    fon_by_id: Dict[int, dict],
+    fon_all: List[dict],
+    espn_by_sport: Dict[str, List[dict]],
+) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]], str, str]:
+    full_sc, reg_sc = None, None
+    score_str, src = "", ""
+
+    feid = item.get("fonbet_event_id")
+    if feid and int(feid) in fon_by_id:
+        res = fon_by_id[int(feid)]
+        full_sc, reg_sc = parse_score_string(res["score"])
+        if full_sc:
+            return full_sc, reg_sc, res["score"], "AUTO_FONBET"
+
+    if fon_all and " - " in item["match_name"]:
+        h_name, a_name = item["match_name"].split(" - ", 1)
+        best_f, best_sc = None, 0.0
+        for fr in fon_all:
+            if not fr["team1"] or not fr["team2"]:
+                continue
+            sh = team_similarity(h_name, fr["team1"])
+            sa = team_similarity(a_name, fr["team2"])
+            if sh >= 0.65 and sa >= 0.65:
+                sc = 0.5 * (sh + sa)
+                if sc > best_sc:
+                    best_sc, best_f = sc, fr
+        if best_f and best_sc >= 0.78:
+            full_sc, reg_sc = parse_score_string(best_f["score"])
+            if full_sc:
+                return full_sc, reg_sc, best_f["score"], "AUTO_FONBET_NAME"
+
+    if item["sport"] in espn_by_sport and " - " in item["match_name"]:
+        h_name, a_name = item["match_name"].split(" - ", 1)
+        best_m, best_sc = None, 0.0
+        for er in espn_by_sport[item["sport"]]:
+            sh = team_similarity(h_name, er["home"])
+            sa = team_similarity(a_name, er["away"])
+            if sh >= 0.60 and sa >= 0.60:
+                sc = 0.5 * (sh + sa)
+                if sc > best_sc:
+                    best_sc, best_m = sc, er
+        if best_m and best_sc >= 0.72:
+            return best_m["full"], best_m["reg"], best_m["score_str"], "AUTO_ESPN"
+
+    return None, None, "", ""
+
+
+def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
+    """
+    Рассчитывает личные tracked_bets И фоновый signal_journal за один проход API.
+    Возвращает (settled_bets, settled_journal_count).
+    """
+    pending_bets = db.get_pending_bets()
+    pending_journal = db.get_pending_journal()
+    if not pending_bets and not pending_journal:
+        return [], 0
 
     now_utc = dt.datetime.now(dt.timezone.utc)
-    eligible = []
+    cutoff = now_utc - dt.timedelta(minutes=95)
     dates_needed = set()
     sports_needed = set()
 
-    for b in pending:
+    eligible_bets = []
+    for b in pending_bets:
         try:
             ko = dt.datetime.strptime(b["kickoff_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc)
         except ValueError:
             continue
-        if ko <= now_utc - dt.timedelta(minutes=95):
-            eligible.append((b, ko))
-            dates_needed.add(ko.strftime("%Y-%m-%d"))
-            dates_needed.add((ko - dt.timedelta(days=1)).strftime("%Y-%m-%d"))
-            dates_needed.add((ko + dt.timedelta(days=1)).strftime("%Y-%m-%d"))
+        if ko <= cutoff:
+            eligible_bets.append(b)
+            for d_off in (-1, 0, 1):
+                dates_needed.add((ko + dt.timedelta(days=d_off)).strftime("%Y-%m-%d"))
             sports_needed.add(b["sport"])
 
-    if not eligible:
-        return []
+    eligible_journal = []
+    for j in pending_journal:
+        try:
+            ko = dt.datetime.strptime(j["kickoff_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            continue
+        if ko <= cutoff:
+            eligible_journal.append(j)
+            for d_off in (-1, 0, 1):
+                dates_needed.add((ko + dt.timedelta(days=d_off)).strftime("%Y-%m-%d"))
+            sports_needed.add(j["sport"])
 
-    fon_by_id, fon_all = fetch_fonbet_results_for_dates(sorted(dates_needed))
+    if not eligible_bets and not eligible_journal:
+        return [], 0
 
-    espn_dates = sorted({d.replace("-", "") for d in dates_needed})
+    # Ограничиваем глубину дат (последние 5 уникальных дат, чтобы не перегружать API)
+    sorted_dates = sorted(dates_needed)[-5:]
+    fon_by_id, fon_all = fetch_fonbet_results_for_dates(sorted_dates)
+
+    espn_dates = sorted({d.replace("-", "") for d in sorted_dates})
     espn_by_sport: Dict[str, List[dict]] = {}
     for sp in sports_needed:
         if sp in ESPN_LEAGUES:
             espn_by_sport[sp] = fetch_espn_finished_for_sport(sp, espn_dates)
 
     settled_out: List[dict] = []
-    for b, _ in eligible:
-        full_sc, reg_sc = None, None
-        score_str, src = "", ""
-
-        # Попытка 1: Фонбет по точному event_id
-        feid = b.get("fonbet_event_id")
-        if feid and int(feid) in fon_by_id:
-            res = fon_by_id[int(feid)]
-            full_sc, reg_sc = parse_score_string(res["score"])
-            if full_sc:
-                score_str = res["score"]
-                src = "AUTO_FONBET"
-
-        # Попытка 2: Фонбет по названиям команд (для ручных /track и смены event_id)
-        if full_sc is None and fon_all and " - " in b["match_name"]:
-            h_name, a_name = b["match_name"].split(" - ", 1)
-            best_f, best_sc = None, 0.0
-            for fr in fon_all:
-                if not fr["team1"] or not fr["team2"]:
-                    continue
-                sh = team_similarity(h_name, fr["team1"])
-                sa = team_similarity(a_name, fr["team2"])
-                if sh >= 0.65 and sa >= 0.65:
-                    sc = 0.5 * (sh + sa)
-                    if sc > best_sc:
-                        best_sc, best_f = sc, fr
-            if best_f and best_sc >= 0.78:
-                full_sc, reg_sc = parse_score_string(best_f["score"])
-                if full_sc:
-                    score_str = best_f["score"]
-                    src = "AUTO_FONBET_NAME"
-
-        # Попытка 3: ESPN (NBA, полная NCAA D1, NHL, NFL, MLB, топ-футбол)
-        if full_sc is None and b["sport"] in espn_by_sport and " - " in b["match_name"]:
-            h_name, a_name = b["match_name"].split(" - ", 1)
-            best_m, best_sc = None, 0.0
-            for er in espn_by_sport[b["sport"]]:
-                sh = team_similarity(h_name, er["home"])
-                sa = team_similarity(a_name, er["away"])
-                if sh >= 0.60 and sa >= 0.60:
-                    sc = 0.5 * (sh + sa)
-                    if sc > best_sc:
-                        best_sc, best_m = sc, er
-            if best_m and best_sc >= 0.72:
-                full_sc, reg_sc = best_m["full"], best_m["reg"]
-                score_str = best_m["score_str"]
-                src = "AUTO_ESPN"
-
+    for b in eligible_bets:
+        full_sc, reg_sc, score_str, src = _resolve_match_score(b, fon_by_id, fon_all, espn_by_sport)
         if full_sc is None or reg_sc is None:
             continue
-
         outcome = grade_bet(
             sport=b["sport"], market=b["market"], side=b["side"],
             full_score=full_sc, reg_score=reg_sc, note=b.get("note") or "",
@@ -338,4 +359,17 @@ def auto_settle_pending(db: IceEdgeDB) -> List[dict]:
             if updated:
                 settled_out.append(updated)
 
-    return settled_out
+    journal_settled = 0
+    for j in eligible_journal:
+        full_sc, reg_sc, score_str, src = _resolve_match_score(j, fon_by_id, fon_all, espn_by_sport)
+        if full_sc is None or reg_sc is None:
+            continue
+        outcome = grade_bet(
+            sport=j["sport"], market=j["market"], side=j["side"],
+            full_score=full_sc, reg_score=reg_sc, note=j.get("note") or "",
+        )
+        if outcome:
+            db.settle_journal_entry(j["id"], outcome, final_score=score_str, source=src)
+            journal_settled += 1
+
+    return settled_out, journal_settled
