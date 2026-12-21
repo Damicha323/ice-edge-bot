@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SQLite база v1.4: история Pinnacle, сигналы, радар, трекер, CLV, Signal Journal (авто-доказательство)."""
+"""SQLite база v1.5: история Pinnacle, кэш The Odds API, сигналы, радар, трекер, CLV, Signal Journal."""
 
 import csv
 import datetime as dt
@@ -47,6 +47,13 @@ class IceEdgeDB:
             CREATE INDEX IF NOT EXISTS idx_pin_snap_lookup
                 ON pinnacle_snapshots (matchup_id, market_key, side, ts_epoch);
 
+            CREATE TABLE IF NOT EXISTS odds_api_cache (
+                sport_key TEXT PRIMARY KEY,
+                fetched_epoch INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                events_count INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS latest_signals (
                 sig_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 scan_ts TEXT NOT NULL,
@@ -66,6 +73,10 @@ class IceEdgeDB:
                 pin_fair REAL,
                 fonbet_odds REAL,
                 ev_pct REAL,
+                ext_fair REAL,
+                ext_books INTEGER DEFAULT 0,
+                ext_ev_pct REAL,
+                ext_status TEXT,
                 an_tkt REAL,
                 an_mny REAL,
                 an_diff REAL,
@@ -144,6 +155,9 @@ class IceEdgeDB:
                 pin_at_detect REAL,
                 pin_fair_at_detect REAL,
                 ev_at_detect REAL,
+                ext_fair REAL,
+                ext_books INTEGER DEFAULT 0,
+                ext_status TEXT,
                 pin_after_1h REAL,
                 pin_close_fair REAL,
                 clv_close_pct REAL,
@@ -163,19 +177,39 @@ class IceEdgeDB:
                 value TEXT
             );
         """)
-        # Безопасная миграция со старых версий БД (v1.0 - v1.3.1)
-        cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(latest_signals)").fetchall()}
-        migrations = [
+
+        # Безопасная миграция со старых версий БД (v1.0 - v1.4)
+        self._ensure_columns("latest_signals", [
+            ("pinnacle_matchup_id", "INTEGER"),
+            ("fonbet_event_id", "INTEGER"),
             ("pin_drift_1h_pct", "REAL"),
+            ("an_tkt", "REAL"),
+            ("an_mny", "REAL"),
+            ("an_diff", "REAL"),
+            ("dk_tkt", "REAL"),
+            ("dk_mny", "REAL"),
+            ("dk_diff", "REAL"),
             ("baskets", "TEXT"),
             ("confirmations", "INTEGER DEFAULT 0"),
             ("data_quality", "INTEGER DEFAULT 50"),
             ("split_conf", "TEXT"),
-        ]
+            ("ext_fair", "REAL"),
+            ("ext_books", "INTEGER DEFAULT 0"),
+            ("ext_ev_pct", "REAL"),
+            ("ext_status", "TEXT"),
+        ])
+        self._ensure_columns("signal_journal", [
+            ("ext_fair", "REAL"),
+            ("ext_books", "INTEGER DEFAULT 0"),
+            ("ext_status", "TEXT"),
+        ])
+        self.conn.commit()
+
+    def _ensure_columns(self, table: str, migrations: List[Tuple[str, str]]):
+        cols = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
         for col_name, col_type in migrations:
             if col_name not in cols:
-                self.conn.execute(f"ALTER TABLE latest_signals ADD COLUMN {col_name} {col_type}")
-        self.conn.commit()
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
 
     def set_meta(self, key: str, value: str):
         self.conn.execute(
@@ -187,6 +221,17 @@ class IceEdgeDB:
         row = self.conn.execute("SELECT value FROM bot_meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
+    def is_auto_push_enabled(self) -> bool:
+        val = self.get_meta("auto_push_enabled", "")
+        if val == "1":
+            return True
+        if val == "0":
+            return False
+        return config.AUTO_PUSH_ENABLED
+
+    def set_auto_push_enabled(self, enabled: bool):
+        self.set_meta("auto_push_enabled", "1" if enabled else "0")
+
     def create_backup_file(self, dst_path: str):
         os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
         if os.path.exists(dst_path):
@@ -196,6 +241,45 @@ class IceEdgeDB:
             self.conn.backup(dst_conn)
         finally:
             dst_conn.close()
+
+    # --- The Odds API Cache & Daily Quota ---
+
+    def get_odds_api_cache(self, sport_key: str) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT sport_key, fetched_epoch, payload_json, events_count FROM odds_api_cache WHERE sport_key = ?",
+            (sport_key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def set_odds_api_cache(self, sport_key: str, fetched_epoch: int, payload_json: str, events_count: int):
+        self.conn.execute(
+            """INSERT OR REPLACE INTO odds_api_cache
+               (sport_key, fetched_epoch, payload_json, events_count)
+               VALUES (?, ?, ?, ?)""",
+            (sport_key, int(fetched_epoch), payload_json, int(events_count)),
+        )
+        self.conn.commit()
+
+    def get_all_odds_api_cache(self, max_age_sec: int, now_epoch: int) -> List[dict]:
+        cutoff = int(now_epoch) - int(max_age_sec)
+        rows = self.conn.execute(
+            "SELECT sport_key, fetched_epoch, payload_json, events_count FROM odds_api_cache WHERE fetched_epoch >= ?",
+            (cutoff,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_odds_api_daily_spent(self, utc_date_str: str) -> int:
+        raw = self.get_meta(f"odds_api_spent_{utc_date_str}", "0")
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+
+    def add_odds_api_daily_spent(self, utc_date_str: str, delta: int) -> int:
+        cur = self.get_odds_api_daily_spent(utc_date_str)
+        new_val = cur + max(0, int(delta))
+        self.set_meta(f"odds_api_spent_{utc_date_str}", str(new_val))
+        return new_val
 
     # --- Pinnacle History & Rolling 1h Snapshots ---
 
@@ -280,6 +364,7 @@ class IceEdgeDB:
         self.conn.execute("DELETE FROM pinnacle_odds WHERE kickoff_utc < ?", (cutoff_iso,))
         self.conn.execute("DELETE FROM pushed_alerts WHERE pushed_utc < ?", (cutoff_iso,))
         self.conn.execute("DELETE FROM pinnacle_snapshots WHERE ts_epoch < ?", (now_epoch - 14400,))
+        self.conn.execute("DELETE FROM odds_api_cache WHERE fetched_epoch < ?", (now_epoch - 172800,))
         journal_cutoff = (
             dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=config.JOURNAL_RETENTION_DAYS)
         ).strftime("%Y-%m-%d %H:%M")
@@ -298,9 +383,10 @@ class IceEdgeDB:
                     scan_ts, pinnacle_matchup_id, fonbet_event_id,
                     sport, league, kickoff_utc, match_name, market, side,
                     pin_open, pin_now, pin_drift_pct, pin_drift_1h_pct, pin_margin_pct, pin_fair,
-                    fonbet_odds, ev_pct, an_tkt, an_mny, an_diff,
+                    fonbet_odds, ev_pct, ext_fair, ext_books, ext_ev_pct, ext_status,
+                    an_tkt, an_mny, an_diff,
                     dk_tkt, dk_mny, dk_diff, runs, signal, baskets, confirmations, data_quality, split_conf, note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     scan_ts,
                     s.get("pinnacle_matchup_id"),
@@ -311,6 +397,10 @@ class IceEdgeDB:
                     s["pin_margin_%"], s["pin_fair"],
                     s["fonbet_odds"],
                     s["ev_%"] if isinstance(s["ev_%"], (int, float)) else None,
+                    _opt_float(s.get("ext_fair")),
+                    int(s.get("ext_books") or 0),
+                    _opt_float(s.get("ext_ev_%")),
+                    s.get("ext_status", ""),
                     _opt_float(s.get("an_tkt_%")), _opt_float(s.get("an_mny_%")), _opt_float(s.get("an_diff")),
                     _opt_float(s.get("dk_tkt_%")), _opt_float(s.get("dk_mny_%")), _opt_float(s.get("dk_diff")),
                     s["runs"], s["signal"],
@@ -352,17 +442,22 @@ class IceEdgeDB:
         tags = sig.get("signal", "")
         baskets = sig.get("baskets", "")
         confs = int(sig.get("confirmations") or 0)
+        fon_odds = float(sig.get("fonbet_odds") or 0.0)
 
         ev_ok_steam = (not ev_is_num) or (ev_val >= config.STEAM_RLM_MIN_EV)
         ev_ok_both = (not ev_is_num) or (ev_val >= config.BOTH_SHARP_MIN_EV)
         ev_ok_contrarian = (not ev_is_num) or (ev_val >= config.CONTRARIAN_SIGNAL_MIN_EV)
 
-        qualifies = (
-            (ev_is_num and ev_val >= min_ev_push)
-            or (("EARLY_STEAM" in tags or "CONFIRMED_STEAM" in tags or "RLM" in tags) and ev_ok_steam)
-            or ("BOTH_SHARP" in tags and ev_ok_both)
-            or (("PUBLIC_TRAP" in baskets or "FAV_DRIFT_UP" in baskets) and confs >= 2 and ev_ok_contrarian)
-        )
+        if fon_odds < config.MIN_ODDS:
+            qualifies = ev_is_num and ev_val >= max(min_ev_push, config.MIN_EV_LOW_ODDS_PCT)
+        else:
+            qualifies = (
+                (ev_is_num and ev_val >= min_ev_push)
+                or (("EARLY_STEAM" in tags or "CONFIRMED_STEAM" in tags or "RLM" in tags) and ev_ok_steam)
+                or ("BOTH_SHARP" in tags and ev_ok_both)
+                or ("SHARP_CONSENSUS" in baskets and confs >= 2 and ev_ok_both)
+                or (("PUBLIC_TRAP" in baskets or "FAV_DRIFT_UP" in baskets) and confs >= 2 and ev_ok_contrarian)
+            )
         if not qualifies:
             return False
 
@@ -391,7 +486,7 @@ class IceEdgeDB:
             return True
         return False
 
-    # --- Signal Journal (авто-журнал всех радарных наблюдений для доказательства CLV/ROI) ---
+    # --- Signal Journal ---
 
     def log_journal_entries(self, radar_rows: List[dict], now_iso: str, now_epoch: int) -> int:
         inserted = 0
@@ -409,8 +504,9 @@ class IceEdgeDB:
                     pinnacle_matchup_id, fonbet_event_id,
                     baskets, signal_tags, confirmations, data_quality, split_conf,
                     fonbet_at_detect, pin_at_detect, pin_fair_at_detect, ev_at_detect,
+                    ext_fair, ext_books, ext_status,
                     pin_close_fair, clv_close_pct, an_diff, dk_diff, status, note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)""",
                 (
                     akey, now_iso, now_epoch, r["kickoff_utc"],
                     r["sport"], r.get("league", ""), r["match"], r["market"], r["side"],
@@ -419,6 +515,7 @@ class IceEdgeDB:
                     int(r.get("confirmations") or 0), int(r.get("data_quality") or 50),
                     r.get("split_conf", "NONE"),
                     float(r["fonbet_odds"]), float(r["pin_now"]), float(r["pin_fair"]), ev_num,
+                    _opt_float(r.get("ext_fair")), int(r.get("ext_books") or 0), r.get("ext_status", ""),
                     float(r["pin_fair"]), ev_num,
                     _opt_float(r.get("an_diff")), _opt_float(r.get("dk_diff")),
                     r.get("note", ""),
@@ -484,7 +581,7 @@ class IceEdgeDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_all_journal(self, limit: int = 2000) -> List[dict]:
+    def get_all_journal(self, limit: int = 3000) -> List[dict]:
         rows = self.conn.execute(
             "SELECT * FROM signal_journal ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
@@ -524,6 +621,7 @@ class IceEdgeDB:
             "id", "detected_msk2", "kickoff_msk2", "sport", "league", "match_name",
             "market", "side", "baskets", "signal_tags", "confirmations", "data_quality", "split_conf",
             "fonbet_at_detect", "pin_at_detect", "pin_fair_at_detect", "ev_at_detect",
+            "ext_fair", "ext_books", "ext_status",
             "pin_after_1h", "pin_close_fair", "clv_close_pct", "an_diff", "dk_diff",
             "status", "final_score", "hypothetical_profit", "settle_source", "note",
         ]
@@ -683,18 +781,18 @@ class IceEdgeDB:
         self.conn.commit()
         return cur.rowcount > 0
 
-    # --- Feedback Digest (всё время в МСК+2 + статистика Signal Journal) ---
+    # --- Feedback Digest (всё время в МСК+2 + статистика Signal Journal + диапазоны кэфов) ---
 
     def build_feedback_digest(self) -> str:
         bets = self.get_all_bets(limit=1000)
         settled = [b for b in bets if b["status"] in ("WIN", "LOSS", "PUSH")]
         pending = [b for b in bets if b["status"] == "PENDING"]
-        journal = self.get_all_journal(limit=2000)
+        journal = self.get_all_journal(limit=3000)
 
         lines: List[str] = []
         now_disp = config.format_display_time(dt.datetime.now(dt.timezone.utc))
         tz_lbl = config.DISPLAY_TZ_LABEL
-        lines.append(f"# ICE-EDGE FEEDBACK DIGEST v1.4 ({now_disp} {tz_lbl})")
+        lines.append(f"# ICE-EDGE FEEDBACK DIGEST v1.5 ({now_disp} {tz_lbl})")
         lines.append("")
 
         if not settled:
@@ -760,7 +858,7 @@ class IceEdgeDB:
             lines.append("## 3. Эффективность сигналов (личный трекер)")
             lines.append("| Сигнал | Ставок (W-L-P) | Профит | ROI% | Avg CLV% |")
             lines.append("| :--- | :---: | :---: | :---: | :---: |")
-            for tag in ("EV+", "EARLY_STEAM", "CONFIRMED_STEAM", "FAST_STEAM", "STEAM", "RLM", "PUBLIC_TRAP", "FAV_DRIFT_UP", "BOTH_SHARP", "MANUAL"):
+            for tag in ("EV+", "SHARP_CONSENSUS", "EARLY_STEAM", "CONFIRMED_STEAM", "STEAM", "RLM", "PUBLIC_TRAP", "FAV_DRIFT_UP", "BOTH_SHARP", "MANUAL"):
                 sub = [b for b in settled if tag in (b.get("signal_tags") or "")]
                 if not sub:
                     continue
@@ -771,12 +869,12 @@ class IceEdgeDB:
                 )
             lines.append("")
 
-            lines.append("## 4. Диапазоны коэффициентов")
+            lines.append("## 4. Диапазоны коэффициентов (личный трекер)")
             buckets = [
-                ("1.45 - 1.80", lambda o: o <= 1.80),
-                ("1.81 - 2.30", lambda o: 1.80 < o <= 2.30),
-                ("2.31 - 3.20", lambda o: 2.30 < o <= 3.20),
-                ("3.21+", lambda o: o > 3.20),
+                ("1.35 - 1.60", lambda o: o <= 1.60),
+                ("1.61 - 2.00", lambda o: 1.60 < o <= 2.00),
+                ("2.01 - 3.00", lambda o: 2.00 < o <= 3.00),
+                ("3.01+", lambda o: o > 3.00),
             ]
             for label, fn in buckets:
                 sub = [b for b in settled if fn(float(b["entry_odds"]))]
@@ -809,14 +907,14 @@ class IceEdgeDB:
                     f"**{b['status']}** ({sc}, {float(b['profit'] or 0):+.2f}u, CLV {clv_s}) [{b['signal_tags']}]"
                 )
 
-        # Раздел 7: Авто-журнал радара (накопление выборки 500-1000 наблюдений для проверки корзин)
+        # Раздел 7: Авто-журнал радара по корзинам и диапазонам кэфов
         if journal:
             j_settled = [r for r in journal if r["status"] in ("WIN", "LOSS", "PUSH")]
             lines.append("")
             lines.append(f"## 7. Журнал радара (авто-проверка корзин: всего {len(journal)}, рассчитано {len(j_settled)})")
             lines.append("| Корзина | Всего | Рассчитано (W-L-P) | Hyp. ROI% | Avg CLV% |")
             lines.append("| :--- | :---: | :---: | :---: | :---: |")
-            for bname in ("EV+", "SHARP_MONEY", "PUBLIC_TRAP", "FAV_DRIFT_UP", "STEAM", "MKT_DISAGREE"):
+            for bname in ("EV+", "SHARP_CONSENSUS", "SHARP_MONEY", "PUBLIC_TRAP", "FAV_DRIFT_UP", "STEAM", "MKT_DISAGREE"):
                 sub_all = [r for r in journal if bname in (r.get("baskets") or "")]
                 if not sub_all:
                     continue
@@ -831,6 +929,33 @@ class IceEdgeDB:
                 clv_s = f"{(sum(clvs) / len(clvs)):+.2f}%" if clvs else "n/a"
                 lines.append(
                     f"| {bname} | {len(sub_all)} | {len(sub_set)} ({w}-{l}-{p}) | {roi_s} | {clv_s} |"
+                )
+
+            lines.append("")
+            lines.append("### 7.1 Журнал радара по диапазонам коэффициентов")
+            lines.append("| Диапазон кэфов | Всего | Рассчитано (W-L-P) | Hyp. ROI% | Avg CLV% |")
+            lines.append("| :--- | :---: | :---: | :---: | :---: |")
+            j_buckets = [
+                ("1.35 - 1.60", lambda o: o <= 1.60),
+                ("1.61 - 2.00", lambda o: 1.60 < o <= 2.00),
+                ("2.01 - 3.00", lambda o: 2.00 < o <= 3.00),
+                ("3.01+", lambda o: o > 3.00),
+            ]
+            for label, fn in j_buckets:
+                sub_all = [r for r in journal if fn(float(r["fonbet_at_detect"]))]
+                if not sub_all:
+                    continue
+                sub_set = [r for r in sub_all if r["status"] in ("WIN", "LOSS", "PUSH")]
+                w = sum(1 for r in sub_set if r["status"] == "WIN")
+                l = sum(1 for r in sub_set if r["status"] == "LOSS")
+                p = sum(1 for r in sub_set if r["status"] == "PUSH")
+                staked = w + l
+                prof = sum(float(r["hypothetical_profit"] or 0.0) for r in sub_set)
+                roi_s = f"{(prof / staked * 100.0):+.1f}%" if staked > 0 else "n/a"
+                clvs = [float(r["clv_close_pct"]) for r in sub_all if r["clv_close_pct"] is not None]
+                clv_s = f"{(sum(clvs) / len(clvs)):+.2f}%" if clvs else "n/a"
+                lines.append(
+                    f"| {label} | {len(sub_all)} | {len(sub_set)} ({w}-{l}-{p}) | {roi_s} | {clv_s} |"
                 )
 
         return "\n".join(lines)

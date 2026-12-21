@@ -2,7 +2,7 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 echo =========================================================
-echo   ICE-EDGE TELEGRAM BOT v1.3 (Engine v4.3 + Esports)
+echo   ICE-EDGE TELEGRAM BOT v1.5 (Engine v4.5 + Odds API)
 echo =========================================================
 echo.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ICE-EDGE Scanner Engine v4.4:
+ICE-EDGE Scanner Engine v4.5 (The Odds API Consensus + Hockey 1X2/ML + Flexible EV+ + Clean FAV_DRIFT_UP):
 Direct Pinnacle + Action Network + DraftKings + Fonbet -> DB + CSV (МСК+2).
 
 Обновления v4.3:
@@ -35,6 +35,7 @@ import requests
 
 import config
 from db import IceEdgeDB
+import odds_api
 
 logger = logging.getLogger("ice_edge_bot")
 
@@ -231,6 +232,58 @@ TEAM_ALIASES = {
     "vgk golden knights": "vegas golden knights", "veg golden knights": "vegas golden knights", "golden knights": "vegas golden knights",
     "was capitals": "washington capitals", "wsh capitals": "washington capitals", "capitals": "washington capitals",
     "wpg jets": "winnipeg jets", "win jets": "winnipeg jets",
+    # KHL & European Hockey (DEL, Ligue Magnus, EIHL, ICEHL)
+    "ska saint petersburg": "ska", "ska st petersburg": "ska", "ska": "ska",
+    "cska moscow": "cska", "cska": "cska",
+    "spartak moscow": "spartak", "spartak": "spartak",
+    "dynamo moscow": "dynamo moscow", "dinamo moscow": "dynamo moscow",
+    "dinamo minsk": "dynamo minsk", "dynamo minsk": "dynamo minsk",
+    "lokomotiv yaroslavl": "lokomotiv", "lokomotiv": "lokomotiv",
+    "metallurg magnitogorsk": "metallurg mg", "metallurg mg": "metallurg mg",
+    "avtomobilist yekaterinburg": "avtomobilist", "avtomobilist": "avtomobilist",
+    "ak bars kazan": "ak bars", "ak bars": "ak bars",
+    "salavat yulaev ufa": "salavat yulaev", "salavat yulaev": "salavat yulaev",
+    "traktor chelyabinsk": "traktor", "traktor": "traktor",
+    "avangard omsk": "avangard", "avangard": "avangard",
+    "torpedo nizhny novgorod": "torpedo nn", "torpedo nn": "torpedo nn",
+    "severstal cherepovets": "severstal", "severstal": "severstal",
+    "neftekhimik nizhnekamsk": "neftekhimik", "neftekhimik": "neftekhimik",
+    "sibir novosibirsk": "sibir", "sibir": "sibir",
+    "amur khabarovsk": "amur", "amur": "amur",
+    "admiral vladivostok": "admiral", "admiral": "admiral",
+    "barys astana": "barys", "barys": "barys",
+    "lada togliatti": "lada", "lada": "lada",
+    "sochi": "sochi", "kunlun red star": "kunlun",
+    # Germany DEL
+    "eisbaren berlin": "berlin", "eisbaeren berlin": "berlin",
+    "adler mannheim": "mannheim",
+    "ehc red bull munchen": "munchen", "red bull munchen": "munchen", "red bull munich": "munchen",
+    "fischtown pinguins": "bremerhaven", "fischtown pinguins bremerhaven": "bremerhaven", "pinguins bremerhaven": "bremerhaven",
+    "kolner haie": "koln", "koelner haie": "koln", "cologne sharks": "koln",
+    "grizzlys wolfsburg": "wolfsburg", "lowen frankfurt": "frankfurt", "loewen frankfurt": "frankfurt",
+    "straubing tigers": "straubing", "erc ingolstadt": "ingolstadt",
+    "schwenninger wild wings": "schwenninger", "nurnberg ice tigers": "nurnberg",
+    "augsburger panther": "augsburg", "iserlohn roosters": "iserlohn",
+    "dusseldorfer eg": "dusseldorf", "dresdner eislowen": "dresden",
+    # France Ligue Magnus
+    "bruleurs de loups de grenoble": "grenoble", "bruleurs de loups": "grenoble", "grenoble": "grenoble",
+    "dragons de rouen": "rouen", "rouen": "rouen",
+    "gothiques d amiens": "amiens", "gothiques amiens": "amiens", "amiens": "amiens",
+    "boxers de bordeaux": "bordeaux", "bordeaux": "bordeaux",
+    "ducs d angers": "angers", "ducs angers": "angers", "angers": "angers",
+    "rapaces de gap": "gap", "gap": "gap",
+    "spartiates de marseille": "marseille", "marseille": "marseille",
+    "aigles de nice": "nice", "nice": "nice",
+    "pionniers de chamonix": "chamonix", "chamonix mont blanc": "chamonix", "chamonix": "chamonix",
+    "jokers de cergy pontoise": "cergy pontoise", "cergy pontoise": "cergy pontoise",
+    "diables rouges de briancon": "briancon", "briancon": "briancon",
+    "hormadi anglet": "anglet", "anglet": "anglet",
+    # UK Elite League
+    "sheffield steelers": "sheffield", "belfast giants": "belfast",
+    "cardiff devils": "cardiff", "nottingham panthers": "nottingham",
+    "guildford flames": "guildford", "coventry blaze": "coventry",
+    "glasgow clan": "glasgow", "dundee stars": "dundee",
+    "manchester storm": "manchester storm", "fife flyers": "fife",
     # MLB
     "ari diamondbacks": "arizona diamondbacks", "az diamondbacks": "arizona diamondbacks", "diamondbacks": "arizona diamondbacks",
     "atl braves": "atlanta braves", "braves": "atlanta braves",
@@ -495,6 +548,7 @@ def parse_pinnacle_sport(
 ) -> List[dict]:
     matchups_by_id: Dict[int, dict] = {}
     child_units_map: Dict[int, Tuple[int, str]] = {}
+    hockey_reg_child_map: Dict[int, int] = {}
 
     for m in matchups_raw:
         if m.get("type") != "matchup" or m.get("isLive") or m.get("parentId") is not None:
@@ -543,7 +597,7 @@ def parse_pinnacle_sport(
             "markets": {},
         }
 
-    if sport_name in ("tennis", "volleyball"):
+    if sport_name in ("tennis", "volleyball", "hockey"):
         for m in matchups_raw:
             pid = m.get("parentId")
             if pid is None or pid not in matchups_by_id or m.get("isLive"):
@@ -551,6 +605,14 @@ def parse_pinnacle_sport(
             units = (m.get("units") or "").lower()
             if (sport_name == "tennis" and "game" in units) or (sport_name == "volleyball" and "point" in units):
                 child_units_map[int(m["id"])] = (int(pid), units)
+            elif sport_name == "hockey":
+                spec = m.get("special")
+                spec_txt = str(spec).lower() if spec else ""
+                if (
+                    units in ("", "regular", "regulation", "regulation time")
+                    and not any(bad in spec_txt for bad in ("shot", "goal", "penalt", "player", "hit", "save", "point"))
+                ):
+                    hockey_reg_child_map[int(m["id"])] = int(pid)
 
     for mk in markets_raw:
         if mk.get("period") != 0 or mk.get("status") not in (None, "open"):
@@ -561,12 +623,17 @@ def parse_pinnacle_sport(
         raw_mid = int(raw_mid)
 
         is_child_gp = False
+        is_hockey_reg_child = False
         if raw_mid in matchups_by_id:
             mid = raw_mid
             unit_mode = matchups_by_id[mid]["units"]
         elif raw_mid in child_units_map:
             mid, unit_mode = child_units_map[raw_mid]
             is_child_gp = True
+        elif raw_mid in hockey_reg_child_map:
+            mid = hockey_reg_child_map[raw_mid]
+            unit_mode = matchups_by_id[mid]["units"]
+            is_hockey_reg_child = True
         else:
             continue
 
@@ -606,7 +673,7 @@ def parse_pinnacle_sport(
                             "H1(0)": {"odds": round(1.0 / pd1, 4), "fair_prob": pd1, "fair_odds": 1.0 / pd1, "margin": margin, "derived": True},
                             "H2(0)": {"odds": round(1.0 / pd2, 4), "fair_prob": pd2, "fair_odds": 1.0 / pd2, "margin": margin, "derived": True},
                         }
-            elif len(by_des) == 2 and "home" in by_des and "away" in by_des:
+            elif len(by_des) == 2 and "home" in by_des and "away" in by_des and not is_hockey_reg_child:
                 probs, margin = devig_power([by_des["home"], by_des["away"]])
                 if probs:
                     p1, p2 = probs
@@ -616,7 +683,7 @@ def parse_pinnacle_sport(
                     }
 
         elif mtype == "spread":
-            if sp_name == "cricket":
+            if sp_name == "cricket" or is_hockey_reg_child:
                 continue
             home_pr, away_pr = None, None
             for pr in prices:
@@ -650,7 +717,7 @@ def parse_pinnacle_sport(
                         }
 
         elif mtype == "total":
-            if sp_name == "cricket":
+            if sp_name == "cricket" or is_hockey_reg_child:
                 continue
             over_pr, under_pr = None, None
             for pr in prices:
@@ -1382,6 +1449,46 @@ def parse_fonbet_payload(payload: dict, now_utc: dt.datetime, max_utc: dt.dateti
                 "home": team1, "away": team2, "kickoff_dt": kickoff,
                 "kickoff_utc": kickoff.strftime("%Y-%m-%d %H:%M"), "markets": markets,
             })
+
+    # Добор итоговой победы с ОТ/буллитами (ML) для хоккея из дочерних подсобытий Фонбета (level == 2)
+    hockey_by_id = {ev["event_id"]: ev for ev in events_out if ev["sport"] == "hockey"}
+    if hockey_by_id:
+        for ev in payload.get("events", []):
+            if ev.get("level") != 2:
+                continue
+            pid = ev.get("parentId")
+            if pid is None or int(pid) not in hockey_by_id:
+                continue
+            parent = hockey_by_id[int(pid)]
+            if "ML" in parent["markets"]:
+                continue
+            cname = (ev.get("name") or "").lower()
+            is_ot_winner = any(
+                k in cname for k in ("overtime", "incl. ot", "with ot", "match winner", "winner of", "shootout", "final")
+            )
+            has_bad = any(
+                b in cname for b in ("1st", "2nd", "3rd", "period", "shot", "penalt", "faceoff", "power", "goal", "hit", "block", "minute")
+            )
+            if not is_ot_winner or has_bad:
+                continue
+            sub_flist = factors_by_event.get(int(ev["id"]), [])
+            sf: Dict[int, float] = {}
+            for fac in sub_flist:
+                fid, val = fac.get("f"), fac.get("v")
+                if fid in (921, 922, 923) and val is not None:
+                    try:
+                        odd = float(val)
+                        if odd > 1.01:
+                            sf[fid] = odd
+                    except (TypeError, ValueError):
+                        pass
+            if 921 in sf and 923 in sf and 922 not in sf:
+                o1, o2 = sf[921], sf[923]
+                if is_valid_2way_pair(o1, o2):
+                    m_1x2 = parent["markets"].get("1X2")
+                    if not m_1x2 or (o1 < m_1x2["1"] and o2 < m_1x2["2"]):
+                        parent["markets"]["ML"] = {"1": o1, "2": o2}
+
     return events_out
 
 
@@ -1416,8 +1523,8 @@ def fetch_fonbet_all(now_utc: dt.datetime, max_utc: dt.datetime) -> List[dict]:
 # ДИАГНОСТИКА /health ДЛЯ RAILWAY И ЛОКАЛЬНОГО ПК
 # ============================================================================
 
-def run_health_check() -> List[dict]:
-    """Проверяет доступность всех 4 источников и возвращает статус, HTTP-код и задержку."""
+def run_health_check(db: Optional[IceEdgeDB] = None) -> List[dict]:
+    """Проверяет доступность всех 5 источников (Pinnacle, AN, DK, Фонбет, The Odds API)."""
     checks = []
 
     # 1. Pinnacle
@@ -1481,6 +1588,9 @@ def run_health_check() -> List[dict]:
         ms = int((time.monotonic() - t0) * 1000)
         checks.append({"name": "Фонбет", "ok": False, "detail": f"{type(exc).__name__} ({ms} ms) — проверь PROXY_FONBET"})
 
+    # 5. The Odds API (бесплатная проверка /v4/sports, 0 кредитов)
+    checks.append(odds_api.check_odds_api_health(db))
+
     return checks
 
 
@@ -1492,6 +1602,7 @@ CSV_FIELDS = [
     "sport", "league", "kickoff_msk2", "match", "market", "side",
     "pin_open", "pin_now", "pin_drift_%", "pin_drift_1h_%", "pin_margin_%", "pin_fair",
     "fonbet_odds", "ev_%",
+    "ext_fair", "ext_books", "ext_ev_%", "ext_status",
     "an_tkt_%", "an_mny_%", "an_diff",
     "dk_tkt_%", "dk_mny_%", "dk_diff",
     "split_conf", "baskets", "confirmations", "data_quality",
@@ -1643,6 +1754,7 @@ def build_tables(
     db: IceEdgeDB,
     now_iso: str,
     now_epoch: int,
+    ext_events: Optional[List[dict]] = None,
 ) -> Tuple[List[dict], List[dict], List[dict], List[dict], int]:
     """
     Возвращает (all_rows, signals, radar, splits_compare, matched_games):
@@ -1720,6 +1832,22 @@ def build_tables(
                 an_diff = (an_mny - an_tkt) if (an_tkt is not None and an_mny is not None) else None
                 dk_diff = (dk_mny - dk_tkt) if (dk_tkt is not None and dk_mny is not None) else None
 
+                ext_fair, ext_books = odds_api.lookup_external_consensus(
+                    pe, mkey, side, ext_events or [], team_similarity
+                )
+                ext_ev_pct: Optional[float] = None
+                ext_status = ""
+                if ext_fair is not None and ext_books > 0:
+                    if not is_hockey_ot_mismatch:
+                        ext_ev_pct = ((float(f_odd) / ext_fair) - 1.0) * 100.0
+                    prob_diff_pp = ((1.0 / ext_fair) - fair_prob) * 100.0
+                    if prob_diff_pp >= 1.5:
+                        ext_status = "SHARPER"
+                    elif prob_diff_pp <= -1.5:
+                        ext_status = "DISAGREE"
+                    else:
+                        ext_status = "AGREE"
+
                 rec = {
                     "_market": mkey,
                     "_side": side,
@@ -1733,6 +1861,10 @@ def build_tables(
                     "_fair_odds": fair_odds,
                     "_f_odd": float(f_odd),
                     "_ev": ev_pct,
+                    "_ext_fair": ext_fair,
+                    "_ext_books": ext_books,
+                    "_ext_ev": ext_ev_pct,
+                    "_ext_status": ext_status,
                     "_an_tkt": an_tkt,
                     "_an_mny": an_mny,
                     "_an_diff": an_diff,
@@ -1849,9 +1981,9 @@ def build_tables(
                         flags.append("PUBLIC_TRAP")
                         baskets.append("PUBLIC_TRAP")
 
-            # Корзина 5: FAV_DRIFT_UP (контрарный сигнал для видов спорта БЕЗ сплитов — теннис, КХЛ, кубки, киберспорт)
+            # Корзина 5: FAV_DRIFT_UP (v1.5: строго только ML и 1X2, убран шум с фор и тоталов!)
             has_fav_drift_up = False
-            if opp is not None:
+            if opp is not None and mkey in ("ML", "1X2"):
                 opp_open = opp["_pin_open"]
                 opp_dr = opp["_drift"]
                 opp_dr1h = opp["_drift_1h"]
@@ -1867,11 +1999,27 @@ def build_tables(
                 flags.append("MKT_DISAGREE")
                 baskets.append("MKT_DISAGREE")
 
+            # Корзина 7: SHARP_CONSENSUS (подтверждение независимым эталоном The Odds API)
+            ext_fair = rec["_ext_fair"]
+            ext_books = rec["_ext_books"]
+            ext_ev_pct = rec["_ext_ev"]
+            ext_status = rec["_ext_status"]
+            has_sharp_consensus = False
+            if ext_books >= 1 and ext_ev_pct is not None:
+                if (ext_ev_pct >= 0.5 and ext_status in ("SHARPER", "AGREE")) or (
+                    ext_status == "SHARPER"
+                    and ev_pct is not None and ev_pct >= -2.0
+                    and (has_ev_plus or has_early_steam or has_confirmed_steam or has_public_trap or has_both_sharp)
+                ):
+                    has_sharp_consensus = True
+                    flags.append("SHARP_CONSENSUS")
+                    baskets.append("SHARP_CONSENSUS")
+
             # Независимые подтверждения (0..4 — исключает двойной счёт пересекающихся флагов!)
             p_price = 1 if (ev_pct is not None and ev_pct >= 1.5 and margin <= 5.5) else 0
             p_flow = 1 if (has_early_steam or has_confirmed_steam or has_fav_drift_up) else 0
             p_splits = 1 if (split_conf in ("HIGH", "MED") or has_rlm or has_public_trap) else 0
-            p_cross = 1 if (has_mkt_disagree or has_both_sharp) else 0
+            p_cross = 1 if (has_mkt_disagree or has_both_sharp or has_sharp_consensus) else 0
             confirmations = p_price + p_flow + p_splits + p_cross
 
             # Data Quality Score (0..100)
@@ -1895,6 +2043,13 @@ def build_tables(
             elif split_conf == "CONFLICT":
                 dq -= 15
 
+            if ext_books >= 2 and ext_status in ("SHARPER", "AGREE"):
+                dq += 10
+            elif ext_books == 1 and ext_status in ("SHARPER", "AGREE"):
+                dq += 5
+            elif ext_books >= 2 and ext_status == "DISAGREE":
+                dq -= 10
+
             dq += confirmations * 5
             dq = max(0, min(100, dq))
 
@@ -1916,6 +2071,10 @@ def build_tables(
                 "pin_fair": round(rec["_fair_odds"], 3),
                 "fonbet_odds": round(rec["_f_odd"], 3),
                 "ev_%": round(ev_pct, 2) if ev_pct is not None else "",
+                "ext_fair": round(ext_fair, 3) if ext_fair is not None else "",
+                "ext_books": ext_books if ext_books > 0 else "",
+                "ext_ev_%": round(ext_ev_pct, 2) if ext_ev_pct is not None else "",
+                "ext_status": ext_status,
                 "an_tkt_%": f"{an_tkt:.0f}" if an_tkt is not None else "",
                 "an_mny_%": f"{an_mny:.0f}" if an_mny is not None else "",
                 "an_diff": f"{an_diff:+.0f}" if an_diff is not None else "",
@@ -1955,7 +2114,8 @@ def build_tables(
     for r in all_rows:
         if r["note"] == "CHECK_MKT":
             continue
-        if not (config.MIN_ODDS <= r["fonbet_odds"] <= config.MAX_ODDS):
+        fon_odd = float(r["fonbet_odds"])
+        if fon_odd > config.MAX_ODDS or fon_odd < config.MIN_ODDS_EV_PLUS:
             continue
         margin_cap = config.MAX_PIN_MARGIN_ESPORTS if r["sport"] == "esports" else config.MAX_PIN_MARGIN
         if r["pin_margin_%"] > margin_cap:
@@ -1966,9 +2126,25 @@ def build_tables(
         ev_val = r["ev_%"]
         ev_is_num = isinstance(ev_val, (int, float))
 
-        # 1) Попадание в широкий радар (любая из 6 корзин при EV >= RADAR_MIN_EV (-5.5%) или OT_vs_REG)
+        # Гибкий порог v1.5: диапазон 1.35..1.59 допускается ТОЛЬКО для сильных чистых EV+ (>= +2.5%)
+        is_low_odds = fon_odd < config.MIN_ODDS
+        if is_low_odds:
+            if not (ev_is_num and config.MIN_EV_LOW_ODDS_PCT <= float(ev_val) <= config.MAX_REALISTIC_EV_PCT):
+                continue
+            r_clean = dict(r)
+            allowed_b = [b for b in baskets_txt.split(" | ") if b in ("EV+", "SHARP_CONSENSUS")]
+            r_clean["baskets"] = " | ".join(allowed_b) if allowed_b else "EV+"
+            fkey = _market_family_key(r_clean)
+            if fkey not in seen_radar_families:
+                seen_radar_families.add(fkey)
+                radar.append(r_clean)
+            if fkey not in seen_sig_families:
+                seen_sig_families.add(fkey)
+                signals.append(r_clean)
+            continue
+
+        # 1) Попадание в широкий радар (любая из 7 корзин при EV >= RADAR_MIN_EV (-5.5%) или OT_vs_REG)
         if baskets_txt and ((not ev_is_num) or float(ev_val) >= config.RADAR_MIN_EV):
-            # Отбрасываем одиночный конфликтный сплит без других оснований
             if not (baskets_txt == "SHARP_MONEY" and r["split_conf"] == "CONFLICT"):
                 fkey = _market_family_key(r)
                 if fkey not in seen_radar_families:
@@ -1984,6 +2160,7 @@ def build_tables(
             "EV+" in sig_txt
             or (("EARLY_STEAM" in sig_txt or "CONFIRMED_STEAM" in sig_txt or "STEAM" in sig_txt or "RLM" in sig_txt) and ev_ok_steam)
             or ("BOTH_SHARP" in sig_txt and ev_ok_both)
+            or ("SHARP_CONSENSUS" in baskets_txt and r["confirmations"] >= 2 and ev_ok_both)
             or (("PUBLIC_TRAP" in baskets_txt or "FAV_DRIFT_UP" in baskets_txt) and r["confirmations"] >= 2 and ev_ok_contrarian)
         )
         if is_strict:
@@ -2066,7 +2243,7 @@ def group_signals_by_match(signals: List[dict]) -> List[Tuple[dict, List[dict]]]
     return [(buckets[k][0], buckets[k][1:]) for k in order]
 
 
-def run_full_scan(db: IceEdgeDB) -> dict:
+def run_full_scan(db: IceEdgeDB, force_odds_api: bool = False) -> dict:
     """Выполняет полный скан. При 0 матчей НЕ перезаписывает прошлые сигналы и CSV!"""
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_epoch = int(now_utc.timestamp())
@@ -2078,6 +2255,10 @@ def run_full_scan(db: IceEdgeDB) -> dict:
     clv_updated = db.update_clv_from_pinnacle(pin_events, now_utc)
     journal_clv_updated = db.update_journal_from_pinnacle(pin_events, now_utc, now_epoch)
 
+    ext_events, odds_api_stats = odds_api.fetch_odds_api_consensus(
+        db, pin_events, now_utc, now_epoch, force=force_odds_api
+    )
+
     an_records = fetch_action_network_all(now_utc)
     dk_records = fetch_draftkings_all()
     fon_events = fetch_fonbet_all(now_utc, max_utc)
@@ -2086,7 +2267,7 @@ def run_full_scan(db: IceEdgeDB) -> dict:
     db.cleanup_old(cutoff, now_epoch)
 
     all_rows, signals, radar, splits_compare, matched_games = build_tables(
-        pin_events, fon_events, an_records, dk_records, db, now_iso, now_epoch
+        pin_events, fon_events, an_records, dk_records, db, now_iso, now_epoch, ext_events=ext_events
     )
 
     if matched_games == 0:
@@ -2125,6 +2306,7 @@ def run_full_scan(db: IceEdgeDB) -> dict:
         "fonbet_games": len(fon_events),
         "an_games": len(an_records),
         "dk_games": len(dk_records),
+        "odds_api_stats": odds_api_stats,
         "matched_games": matched_games,
         "total_markets": len(all_rows),
         "esports_markets": esports_matched,

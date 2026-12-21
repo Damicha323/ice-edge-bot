@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ICE-EDGE Telegram Bot v1.4 (Engine v4.4 — Two-Stage Radar + Signal Journal + Slate Export + МСК+2).
+ICE-EDGE Telegram Bot v1.5 (Engine v4.5 — Odds API Consensus + Hockey 1X2/ML + Silent Mode + Flexible EV+ + МСК+2).
 
 Новое в v1.4:
 - Поднят MIN_ODDS = 1.65 (убирает «тяжёлые» короткие кэфы).
-- Двухступенчатый радар (6 корзин): EV+, SHARP_MONEY, PUBLIC_TRAP (против толпы),
+- Двухступенчатый радар (7 корзин): EV+, SHARP_MONEY, PUBLIC_TRAP (против толпы),
   FAV_DRIFT_UP (контрарный для тенниса/КХЛ/кубков), EARLY_STEAM / CONFIRMED_STEAM и MKT_DISAGREE.
 - Оценка качества сигнала: независимые подтверждения (confirmations 0..4), DATA_QUALITY (0..100)
   и SPLIT_CONFIDENCE (HIGH/MED/LOW/CONFLICT).
@@ -117,6 +117,16 @@ def fmt_signal_card(s: dict, extras: Optional[List[dict]] = None) -> str:
     sconf_badge = f" [{sconf}]" if sconf not in ("", "NONE") else ""
     splits_line = f"\n📊 Сплиты: {' | '.join(split_parts)}{sconf_badge}" if split_parts else ""
 
+    ext_books = int(s.get("ext_books") or 0) if str(s.get("ext_books") or "").isdigit() else 0
+    ext_fair = s.get("ext_fair")
+    ext_ev = s.get("ext_ev_pct") if "ext_ev_pct" in s else s.get("ext_ev_%")
+    ext_st = str(s.get("ext_status") or "")
+    ext_line = ""
+    if ext_books > 0 and ext_fair not in (None, ""):
+        ext_ev_s = f", EV {float(ext_ev):+.1f}%" if isinstance(ext_ev, (int, float)) else ""
+        st_b = f" [{ext_st}]" if ext_st else ""
+        ext_line = f"\n🌐 Консенсус ({ext_books} БК): fair {float(ext_fair):.2f}{ext_ev_s}{st_b}"
+
     extras_line = ""
     if extras:
         ex_parts = []
@@ -149,6 +159,7 @@ def fmt_signal_card(s: dict, extras: Optional[List[dict]] = None) -> str:
         f"👉 Ставка: <b>{side}</b> @ <b>{fon:.2f}</b> (Фонбет)\n"
         f"📈 Pin: {pin_now:.2f} (fair {pin_fair:.2f}, маржа {margin:.1f}%) | EV: {ev_str} | Дрифт: {drift_str}{d1h_str}\n"
         f"🛡 Качество: <b>DQ {dq}/100</b> | Подтв.: <b>{confs}/4</b>"
+        f"{ext_line}"
         f"{splits_line}"
         f"{extras_line}\n"
         f"🏷 <code>{sig_tags}{note_str}</code>"
@@ -206,6 +217,13 @@ def export_slate_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🏀 Весь баскет", callback_data="slate:basketball"),
             InlineKeyboardButton(text="🏒 Весь хоккей", callback_data="slate:hockey"),
         ],
+        [
+            InlineKeyboardButton(text="🏐 Волейбол", callback_data="slate:volleyball"),
+            InlineKeyboardButton(text="🤾 Гандбол", callback_data="slate:handball"),
+        ],
+        [
+            InlineKeyboardButton(text="🌐 Сверка Odds API", callback_data="oddsapi:sync"),
+        ],
     ])
 
 
@@ -224,21 +242,30 @@ async def cmd_start(message: Message):
     pending_cnt = len(db.get_pending_bets())
     radar_cnt = db.get_meta("last_radar_count", "0")
     gs_status = "подключена ✅" if sheets_sync.is_enabled() else "выключена (SQLite)"
+    push_status = "ВКЛ 🔔" if db.is_auto_push_enabled() else "ВЫКЛ 🔕 (тихий сбор)"
+    today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    oapi_spent = db.get_odds_api_daily_spent(today_utc)
+    oapi_rem = db.get_meta("odds_api_remaining", "?")
+    oapi_status = (
+        f"план <b>{config.ODDS_API_PLAN}</b> (сегодня {oapi_spent}/{config.ODDS_API_DAILY_BUDGET}, ост. {oapi_rem})"
+        if config.ODDS_API_KEY else "выключен (нет ODDS_API_KEY)"
+    )
 
     text = (
-        "⚡ <b>ICE-EDGE Bot v1.4 (Engine v4.4 · Two-Stage Radar · Railway 24/7)</b>\n\n"
+        "⚡ <b>ICE-EDGE Bot v1.5 (Engine v4.5 · Sharp Consensus · Railway 24/7)</b>\n\n"
         f"• Твой ID: <code>{message.from_user.id}</code>\n"
-        f"• Время выдачи: <b>{config.DISPLAY_TZ_LABEL}</b> (UTC+{config.DISPLAY_TZ_OFFSET_HOURS}) | Мин. кэф: <b>{config.MIN_ODDS:.2f}</b>\n"
-        f"• Дисциплины ({len(config.ENABLED_SPORTS)}): <code>{', '.join(config.ENABLED_SPORTS)}</code>\n"
-        f"• Автоскан: каждые <b>{config.SCAN_INTERVAL_MIN} мин</b> (последний: {last_scan_disp}, в радаре: {radar_cnt})\n"
+        f"• Время: <b>{config.DISPLAY_TZ_LABEL}</b> | Мин. кэф: <b>{config.MIN_ODDS:.2f}</b> (EV+ от <b>{config.MIN_ODDS_EV_PLUS:.2f}</b> при +{config.MIN_EV_LOW_ODDS_PCT:.1f}%)\n"
+        f"• Авто-пуши: <b>{push_status}</b> (команда <code>/push on|off</code>)\n"
+        f"• The Odds API: {oapi_status}\n"
+        f"• Автоскан: каждые <b>{config.SCAN_INTERVAL_MIN} мин</b> (посл.: {last_scan_disp}, радар: {radar_cnt})\n"
         f"• Авто-расчёт: каждые <b>{config.SETTLE_INTERVAL_MIN} мин</b> | В игре: <b>{pending_cnt}</b>\n"
         f"• Google Таблица: {gs_status}\n\n"
-        "<b>Команды v1.4:</b>\n"
-        "• <code>/export</code> — базовый AI-пакет (Дайджест + Радар 6 корзин + Сигналы + кнопки срезов)\n"
-        "• <code>/export tennis</code> (или <code>soccer</code>, <code>nba</code>, <code>nhl</code>, <code>khl</code>, <code>esports</code>, <code>all</code>, <code>log</code>) — выгрузка полной массы нужного спорта\n"
-        "• <code>/health</code> — диагностика 4 источников и хранилища\n"
-        "• <code>/backup</code> — скачать копию <code>ice_edge.db</code>\n"
-        "• <code>/track</code> — добавить ставку вручную"
+        "<b>Команды v1.5:</b>\n"
+        "• <code>/export</code> — пакет AI (Дайджест + Радар 7 корзин + Сигналы + кнопки срезов, включая Волейбол и Гандбол)\n"
+        "• <code>/oddsapi</code> — статус квоты и ручная сверка The Odds API\n"
+        "• <code>/push on</code> / <code>/push off</code> — включить/выключить авто-уведомления\n"
+        "• <code>/health</code> — диагностика всех 5 источников и остатка кредитов\n"
+        "• <code>/backup</code> — скачать копию <code>ice_edge.db</code> | <code>/track</code> — ручная ставка"
     )
     await message.answer(text, reply_markup=MAIN_KB)
 
@@ -247,13 +274,13 @@ async def cmd_start(message: Message):
 async def cmd_health(message: Message):
     if not is_authorized(message.from_user.id):
         return
-    msg = await message.answer("🩺 Проверяю связь со всеми 4 источниками...")
-    checks = await asyncio.to_thread(run_health_check)
+    msg = await message.answer("🩺 Проверяю связь со всеми 5 источниками...")
+    checks = await asyncio.to_thread(run_health_check, db)
+    push_st = "ON" if db.is_auto_push_enabled() else "OFF (silent)"
     lines = [
-        "🩺 <b>Диагностика источников ICE-EDGE v1.4</b>",
-        f"• PROXY_FOREIGN: <code>{'ON' if config.PROXY_FOREIGN else 'direct'}</code>",
-        f"• PROXY_FONBET: <code>{'ON' if config.PROXY_FONBET else 'direct'}</code>",
-        f"• MIN_ODDS: <code>{config.MIN_ODDS:.2f}</code> | RADAR_MIN_EV: <code>{config.RADAR_MIN_EV:+.1f}%</code>",
+        "🩺 <b>Диагностика источников ICE-EDGE v1.5</b>",
+        f"• PROXY_FOREIGN: <code>{'ON' if config.PROXY_FOREIGN else 'direct'}</code> | PROXY_FONBET: <code>{'ON' if config.PROXY_FONBET else 'direct'}</code>",
+        f"• MIN_ODDS: <code>{config.MIN_ODDS:.2f}</code> (EV+ от <code>{config.MIN_ODDS_EV_PLUS:.2f}</code>) | Авто-пуши: <code>{push_st}</code>",
         f"• Хранилище: <code>{html.escape(config.DB_PATH)}</code>",
         "",
     ]
@@ -261,6 +288,74 @@ async def cmd_health(message: Message):
         icon = "✅" if c["ok"] else "❌"
         lines.append(f"{icon} <b>{c['name']}</b>: {html.escape(c['detail'])}")
     await msg.edit_text("\n".join(lines))
+
+
+@router.message(Command("push"))
+async def cmd_push_toggle(message: Message):
+    if not is_authorized(message.from_user.id):
+        return
+    parts = (message.text or "").strip().split()
+    if len(parts) >= 2:
+        arg = parts[1].lower()
+        if arg in ("on", "1", "true", "вкл"):
+            db.set_auto_push_enabled(True)
+            await message.answer("🔔 Авто-пуши сигналов в Telegram <b>ВКЛЮЧЕНЫ</b>.")
+            return
+        if arg in ("off", "0", "false", "выкл"):
+            db.set_auto_push_enabled(False)
+            await message.answer("🔕 Авто-пуши сигналов <b>ВЫКЛЮЧЕНЫ</b> (тихий сбор базы 24/7).")
+            return
+    cur = "ВКЛ 🔔" if db.is_auto_push_enabled() else "ВЫКЛ 🔕"
+    await message.answer(
+        f"Текущий режим авто-пушей: <b>{cur}</b>\n"
+        "Используй <code>/push on</code> или <code>/push off</code>."
+    )
+
+
+async def _run_oddsapi_sync(target_msg: Message):
+    if not config.ODDS_API_KEY:
+        await target_msg.answer(
+            "ℹ️ <b>The Odds API не подключён.</b>\n"
+            "Добавь <code>ODDS_API_KEY</code> (и при необходимости <code>ODDS_API_PLAN=free</code> или <code>20k</code>) в Railway Variables."
+        )
+        return
+    if scan_lock.locked():
+        await target_msg.answer("⏳ Скан уже идёт, подожди 15–20 секунд...")
+        return
+    wait_msg = await target_msg.answer(
+        f"🌐 Запускаю скан с принудительной сверкой The Odds API (план <b>{config.ODDS_API_PLAN}</b>)..."
+    )
+    async with scan_lock:
+        try:
+            res = await asyncio.to_thread(run_full_scan, db, True)
+        except Exception as exc:
+            await wait_msg.edit_text(f"⚠️ Ошибка сверки Odds API: <code>{html.escape(str(exc))}</code>")
+            return
+    st = res.get("odds_api_stats") or {}
+    await wait_msg.edit_text(
+        f"✅ <b>Сверка The Odds API завершена ({res['scan_display']} {config.DISPLAY_TZ_LABEL})</b>\n"
+        f"• План: <b>{st.get('plan', config.ODDS_API_PLAN)}</b> | Потрачено за вызов: <b>{st.get('credits_spent_run', 0)}</b> кр.\n"
+        f"• За сегодня: <b>{st.get('daily_spent', 0)}/{st.get('daily_budget', config.ODDS_API_DAILY_BUDGET)}</b> | Остаток квоты: <b>{st.get('remaining', '?')}</b>\n"
+        f"• Обновлено лиг: <b>{st.get('fetched_leagues', 0)}</b> | Из кэша: <b>{st.get('cached_leagues', 0)}</b> | Событий консенсуса: <b>{st.get('events_count', 0)}</b>\n"
+        f"• В радаре: <b>{res['radar_count']}</b> | Строгих сигналов: <b>{res['signals_count']}</b>\n"
+        "Жми <b>📤 Экспорт для AI</b>, чтобы скачать обновлённый <code>radar_latest.csv</code>."
+    )
+
+
+@router.message(Command("oddsapi"))
+async def cmd_oddsapi(message: Message):
+    if not is_authorized(message.from_user.id):
+        return
+    await _run_oddsapi_sync(message)
+
+
+@router.callback_query(F.data == "oddsapi:sync")
+async def cb_oddsapi_sync(call: CallbackQuery):
+    if not is_authorized(call.from_user.id):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    await call.answer("Запускаю сверку Odds API...")
+    await _run_oddsapi_sync(call.message)
 
 
 @router.message(Command("backup"))
@@ -298,12 +393,19 @@ async def cmd_scan(message: Message):
             )
             return
 
+    ost = res.get("odds_api_stats") or {}
+    oapi_line = ""
+    if ost.get("enabled"):
+        oapi_line = (
+            f"\n• Odds API: событий <b>{ost.get('events_count', 0)}</b> "
+            f"(запрос +{ost.get('credits_spent_run', 0)}, день {ost.get('daily_spent', 0)}/{ost.get('daily_budget', 0)}, ост. {ost.get('remaining', '?')})"
+        )
     summary = (
         f"✅ <b>Скан завершён ({res['scan_display']} {config.DISPLAY_TZ_LABEL})</b>\n"
         f"• Pinnacle: {res['pinnacle_games']} | Фонбет: {res['fonbet_games']}\n"
-        f"• Сплиты AN: {res['an_games']} | DK: {res['dk_games']}\n"
+        f"• Сплиты AN: {res['an_games']} | DK: {res['dk_games']}{oapi_line}\n"
         f"• Сшито матчей: <b>{res['matched_games']}</b> ({res['total_markets']} рынков, киберспорт: {res['esports_markets']})\n"
-        f"• Строгих сигналов: <b>{res['signals_count']}</b> (матчей: <b>{res['unique_matches_count']}</b>) | В радаре (6 корзин): <b>{res['radar_count']}</b>\n"
+        f"• Строгих сигналов: <b>{res['signals_count']}</b> (матчей: <b>{res['unique_matches_count']}</b>) | В радаре (7 корзин): <b>{res['radar_count']}</b>\n"
         f"• Обновлено CLV: трекер {res['clv_updated']} / журнал {res['journal_clv_updated']} (+{res['journal_logged']} нов.)"
     )
     await wait_msg.edit_text(summary)
@@ -334,7 +436,7 @@ async def _send_signals_page(target, page: int = 0, edit: bool = False):
     per_page = 5
     total = db.count_latest_signals()
     if total == 0:
-        txt = "📭 Строгих сигналов по текущим фильтрам нет. Проверь <b>📤 Экспорт для AI</b> (там широкий радар на 6 корзин) или нажми <b>📡 Скан сейчас</b>."
+        txt = "📭 Строгих сигналов по текущим фильтрам нет. Проверь <b>📤 Экспорт для AI</b> (там широкий радар на 7 корзин) или нажми <b>📡 Скан сейчас</b>."
         if edit:
             await target.edit_text(txt)
         else:
@@ -526,7 +628,7 @@ async def cmd_settle(message: Message):
     if settle_lock.locked():
         await message.answer("⏳ Проверка результатов уже идёт...")
         return
-    msg = await message.answer("🔄 Проверяю завершённые матчи (Фонбет Results + ESPN)...")
+    msg = await message.answer("🔄 Проверяю завершённые матчи (Фонбет Results + ESPN + Odds API)...")
     async with settle_lock:
         try:
             settled, j_settled = await asyncio.to_thread(auto_settle_pending, db)
@@ -610,7 +712,7 @@ async def cmd_export(message: Message):
 
     await message.answer(
         f"📤 <b>Двухступенчатый пакет для AI готов ({config.DISPLAY_TZ_LABEL}).</b>\n"
-        "Закинь <b>radar_latest.csv</b> + <b>ai_feedback_digest.md</b> в чат (там все 6 корзин, включая биг-маркеты, PUBLIC_TRAP, SHARP_MONEY и Data Quality):"
+        "Закинь <b>radar_latest.csv</b> + <b>ai_feedback_digest.md</b> в чат (там все 7 корзин, включая биг-маркеты, PUBLIC_TRAP, SHARP_MONEY и Data Quality):"
     )
     await message.answer_document(
         FSInputFile(digest_path),
@@ -619,7 +721,7 @@ async def cmd_export(message: Message):
     if os.path.exists(radar_csv):
         await message.answer_document(
             FSInputFile(radar_csv),
-            caption=f"2/3 📡 Широкий радар (6 корзин · {last_disp} {config.DISPLAY_TZ_LABEL})",
+            caption=f"2/3 📡 Широкий радар (7 корзин · {last_disp} {config.DISPLAY_TZ_LABEL})",
         )
     if os.path.exists(sig_csv):
         await message.answer_document(
@@ -663,7 +765,7 @@ async def background_scan_loop(bot: Bot):
                     res["matched_games"], res["signals_count"], res["radar_count"],
                     res["esports_markets"], len(res["new_alerts"]), res["journal_logged"],
                 )
-            if res["new_alerts"]:
+            if res["new_alerts"] and db.is_auto_push_enabled():
                 chat_ids = get_notify_chat_ids()
                 for cid in chat_ids:
                     for alert_grp in res["new_alerts"][:6]:
@@ -780,7 +882,7 @@ async def main():
 
     tg_proxy = resolve_telegram_proxy()
     logger.info(
-        "Запуск ICE-EDGE Bot v1.4 (DB=%s, TZ=%s, MIN_ODDS=%.2f, TG proxy=%s)",
+        "Запуск ICE-EDGE Bot v1.5 (DB=%s, TZ=%s, MIN_ODDS=%.2f, TG proxy=%s)",
         config.DB_PATH, config.DISPLAY_TZ_LABEL, config.MIN_ODDS, tg_proxy or "direct",
     )
 
