@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ICE-EDGE Scanner Engine v4.5 (The Odds API Consensus + Hockey 1X2/ML + Flexible EV+ + Clean FAV_DRIFT_UP):
+ICE-EDGE Scanner Engine v4.5.1 (Fonbet Hockey ML 7035/7036 + Extra Spread/Total Pairs + Euro/KHL Aliases):
 Direct Pinnacle + Action Network + DraftKings + Fonbet -> DB + CSV (МСК+2).
 
 Обновления v4.3:
@@ -242,7 +242,16 @@ TEAM_ALIASES = {
     "metallurg magnitogorsk": "metallurg mg", "metallurg mg": "metallurg mg",
     "avtomobilist yekaterinburg": "avtomobilist", "avtomobilist": "avtomobilist",
     "ak bars kazan": "ak bars", "ak bars": "ak bars",
-    "salavat yulaev ufa": "salavat yulaev", "salavat yulaev": "salavat yulaev",
+    "salavat yulaev ufa": "salavat yulaev", "salavat yulaev": "salavat yulaev", "salavat yulayev": "salavat yulaev",
+    "hk sochi": "sochi", "shanghai dragons": "kunlun", "kunlun": "kunlun",
+    "torpedo nn": "torpedo nn", "ska st petersburg": "ska",
+    "oulun karpat": "karpat", "karpat": "karpat", "tps turku": "tps", "tps": "tps",
+    "vaasan sport": "vaasan sport", "tappara tampere": "tappara", "tappara": "tappara",
+    "fribourg gotteron": "fribourg", "scl tigers": "langnau", "langnau tigers": "langnau",
+    "ev zug": "zug", "sc bern": "bern", "hc ajoie": "ajoie", "rapperswill": "rapperswil", "rapperswil jona": "rapperswil",
+    "hc ocelari trinec": "trinec", "ocelari trinec": "trinec", "skoda plzen": "plzen", "hc plzen": "plzen",
+    "fillah": "villach", "ec vsv": "villach", "villacher sv": "villach", "graz 99ers": "graz", "graz": "graz",
+    "nice aigles": "nice", "angers ducs": "angers",
     "traktor chelyabinsk": "traktor", "traktor": "traktor",
     "avangard omsk": "avangard", "avangard": "avangard",
     "torpedo nizhny novgorod": "torpedo nn", "torpedo nn": "torpedo nn",
@@ -1260,12 +1269,12 @@ def lookup_split_for_market(
 # ============================================================================
 
 FONBET_SPREAD_PAIRS = [
-    (927, 928), (989, 991), (1569, 1572),
-    (1672, 1675), (1677, 1678), (1680, 1681),
+    (927, 928), (910, 912), (989, 991), (1569, 1572),
+    (1672, 1675), (1677, 1678), (1680, 1681), (1683, 1684), (1686, 1687),
 ]
 FONBET_TOTAL_PAIRS = [
     (930, 931), (1696, 1697), (1727, 1728),
-    (1730, 1731), (1733, 1734), (1736, 1737), (1739, 1740),
+    (1730, 1731), (1733, 1734), (1736, 1737), (1739, 1740), (1739, 1791),
 ]
 FONBET_SPORT_ID_MAP = {
     1: "soccer", 2: "hockey", 3: "basketball", 4: "tennis",
@@ -1389,7 +1398,7 @@ def parse_fonbet_payload(payload: dict, now_utc: dt.datetime, max_utc: dt.dateti
                 continue
             if odd <= 1.0:
                 continue
-            if fid in (921, 922, 923, 924, 925):
+            if fid in (921, 922, 923, 924, 925, 7035, 7036):
                 f_single[fid] = odd
             else:
                 pts = parse_fonbet_param(fac)
@@ -1402,6 +1411,13 @@ def parse_fonbet_payload(payload: dict, now_utc: dt.datetime, max_utc: dt.dateti
                 markets["1X2"] = {"1": f_single[921], "X": f_single[922], "2": f_single[923]}
             else:
                 markets["ML"] = {"1": f_single[921], "2": f_single[923]}
+        # Итоговая победа с учётом ОТ/буллитов (в Фонбете на level=1 это факторы 7035 / 7036)
+        if "ML" not in markets and 7035 in f_single and 7036 in f_single:
+            o1_ml, o2_ml = f_single[7035], f_single[7036]
+            if is_valid_2way_pair(o1_ml, o2_ml):
+                m_1x2 = markets.get("1X2")
+                if not m_1x2 or (o1_ml < m_1x2["1"] and o2_ml < m_1x2["2"]):
+                    markets["ML"] = {"1": o1_ml, "2": o2_ml}
         dc = {}
         if 924 in f_single:
             dc["1X"] = f_single[924]
