@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Автоматический сборщик результатов v1.5.3 (анти-зависание + инвертированный индекс + параллельный ESPN):
-1. Fonbet Results JSON: 15 зеркал (clientsapi01w/02w/51w + line01w/02w/06w/07w, en + ru),
-   sticky-кэш, keep-alive Session, дедупликация по ID и контроль даты события при поиске по имени.
-2. Инвертированный индекс токенов (_IndexedRecords) + кэш по матчу (score_cache):
-   ускорение сшивки 589 строк x 15 000+ событий с ~30 минут до < 0.3 секунды!
-3. Параллельный сбор ESPN (ThreadPoolExecutor max_workers=8) строго по нужным датам каждого вида спорта.
+Автоматический сборщик результатов v1.5.4 (исправление коллизий ID Fonbet + защита от дочерних рынков + стабильный ESPN):
+1. Fonbet Results JSON (results.json.php): в этом эндпоинте поле `id` — локальный порядковый счётчик ('1','2','3'...),
+   а не `fonbet_event_id`! Поэтому v1.5.4:
+   - дедуплицирует события по (line_date, start_ts, name, score), НЕ перезаписывая прошлые дни!
+   - пишет в fon_by_id только настоящие 7+ значные ID (>= 1_000_000);
+   - отбрасывает служебные подсобытия без разделителя команд (Corners, Yellow cards, 1st half и т.д.);
+   - безопасно проверяет ОТ/буллиты по границам слов (чтобы '90-min' или 'total' не считались овертаймом).
+2. Инвертированный индекс (_IndexedRecords) + кэш по матчу (score_cache) + окно MAX_FONBET_DATES_PER_CYCLE = 7.
+3. Стабильный параллельный ESPN (max_workers=4, timeout=(6, 15) + 1 ретрай, без троттлинга на mens-college-basketball).
 4. Официальный бесплатный NHL API (api-web.nhle.com/v1/score/{date}) с точным REG vs OT/SO.
-5. Резервный The Odds API /scores.
-6. Расширенный /debug_settle: показывает 2 сырых примера ответа Фонбета, примеры ID журнала и совпадения по имени.
+5. /debug_settle проверяет реальные даты зависших записей журнала (а не только вчера/сегодня).
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -36,7 +38,7 @@ from scanner import (
 
 logger = logging.getLogger("ice_edge_bot")
 
-# Рабочие зеркала и пути Fonbet Results (clientsapi01w ставим первым — подтверждено на Railway)
+# Рабочие зеркала и пути Fonbet Results (clientsapi01w подтверждён на Railway)
 FONBET_RESULTS_URLS = [
     "https://clientsapi01w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
     "https://clientsapi02w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
@@ -90,23 +92,41 @@ ESPN_LEAGUES = {
 
 SCORE_PAIR_RE = re.compile(r"(\d+)\s*[:\-]\s*(\d+)")
 TEAM_SPLIT_RE = re.compile(r"\s+[\-–—]\s+|\s+vs\.?\s+", re.IGNORECASE)
+OT_MARKER_RE = re.compile(
+    r"(?<!\w)(?:ot|so|pen|penalties|shootout|aet|ap|et|extra\s+time|overtime|от|бул|буллиты|пен|пенальти|дв)(?!\w)",
+    re.IGNORECASE,
+)
+BAD_STAT_NAMES = (
+    "corners", "yellow card", "red card", "bookings", "shots on", "shots",
+    "offsides", "fouls", "throw-in", "throw in", "goal kick", "saves", "hits",
+    "blocks", "face off", "faceoff", "penalty min", "2-min", "power play",
+    "1st half", "2nd half", "1st period", "2nd period", "3rd period",
+    "1st quarter", "2nd quarter", "3rd quarter", "4th quarter",
+    "1st set", "2nd set", "3rd set", "4th set", "5th set",
+    "угловые", "жёлтые карточки", "желтые карточки", "удары в створ",
+    "офсайды", "фолы", "вбрасывания", "штрафное время",
+)
 GENERIC_INDEX_TOKENS = {
     "united", "city", "town", "state", "real", "inter", "dynamo", "dinamo",
     "spartak", "torpedo", "hapoel", "maccabi", "sporting", "atletico", "athletic",
     "central", "north", "south", "east", "west", "saint", "san", "new", "los",
     "club", "youth", "women", "reserves", "academy",
 }
-MAX_FONBET_DATES_PER_CYCLE = 5
+REAL_FONBET_ID_MIN = 1_000_000
+MAX_FONBET_DATES_PER_CYCLE = 7
 
 
 def parse_score_string(
     raw: str,
+    extra_note: str = "",
 ) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
     """
     Парсит строку счёта вроде:
-    - '3:2 (1:0, 0:1, 1:1, 1:0) OT' -> full=(3,2), reg=(2,2), sub=(3,2)
-    - '3:1 (25:20, 22:25, 25:18, 25:19)' -> full=(3,1), reg=(3,1), sub=(97,82)
-    - '2:1 (6:4, 4:6, 7:5)' -> full=(2,1), reg=(2,1), sub=(17,15)
+    - '0:1 (0-0 0-1)' -> full=(0,1), reg=(0,1), sub=(0,1)
+    - '3:2 (1-0 0-1 1-1 1-0) OT' -> full=(3,2), reg=(2,2), sub=(3,2)
+    - '3:2 (1-0 0-1 1-1) SO' -> full=(3,2), reg=(2,2), sub=(2,2)
+    - '3:1 (25-20 22-25 25-18 25-19)' -> full=(3,1), reg=(3,1), sub=(97,82)
+    - '2:1 (6-4 4-6 7-5)' -> full=(2,1), reg=(2,1), sub=(17,15)
     """
     if not raw:
         return None, None, None
@@ -118,6 +138,7 @@ def parse_score_string(
     reg = full
     sub: Optional[Tuple[int, int]] = None
 
+    has_ot = bool(OT_MARKER_RE.search(f"{s} {extra_note or ''}"))
     paren = re.search(r"\(([^)]+)\)", s)
     if paren:
         parts = SCORE_PAIR_RE.findall(paren.group(1))
@@ -125,25 +146,33 @@ def parse_score_string(
             s1 = sum(int(a) for a, _ in parts)
             s2 = sum(int(b) for _, b in parts)
             sub = (s1, s2)
-        low = s.lower()
-        if any(k in low for k in ("ot", "so", "pen", "ap", "et", "от", "бул", "пен", "дв")) and len(parts) >= 4:
-            r1 = sum(int(a) for a, _ in parts[:3])
-            r2 = sum(int(b) for _, b in parts[:3])
-            if r1 == r2:
-                reg = (r1, r2)
-        elif any(k in low for k in ("ot", "so", "pen", "ap", "et", "от", "бул", "пен", "дв")) and len(parts) == 3:
-            r1 = sum(int(a) for a, _ in parts[:2])
-            r2 = sum(int(b) for _, b in parts[:2])
-            if r1 == r2:
-                reg = (r1, r2)
+            if has_ot:
+                if len(parts) >= 4:
+                    r1 = sum(int(a) for a, _ in parts[:3])
+                    r2 = sum(int(b) for _, b in parts[:3])
+                    if r1 == r2:
+                        reg = (r1, r2)
+                elif len(parts) == 3:
+                    # Хоккей с буллитами: '3:2 (1-0 0-1 1-1)' -> сумма 3 периодов равна 2:2
+                    if s1 == s2 and abs(full[0] - full[1]) == 1 and max(full) == s1 + 1:
+                        reg = (s1, s2)
+                    else:
+                        r1 = sum(int(a) for a, _ in parts[:2])
+                        r2 = sum(int(b) for _, b in parts[:2])
+                        if r1 == r2:
+                            reg = (r1, r2)
+                elif len(parts) == 2 and s1 == s2:
+                    reg = (s1, s2)
+    elif has_ot and abs(full[0] - full[1]) == 1:
+        # Фолбэк: '3:2 OT' без росписи периодов -> основное время было ничьей
+        m = min(full[0], full[1])
+        reg = (m, m)
+
     return full, reg, sub
 
 
 def _fast_sim_norm(na: str, ta: frozenset, nb: str, tb: frozenset) -> float:
-    """Быстрая оценка схожести по уже нормализованным строкам и тегам."""
-    if ta != tb:
-        return 0.0
-    if not na or not nb:
+    if ta != tb or not na or not nb:
         return 0.0
     if na == nb:
         return 1.0
@@ -159,7 +188,6 @@ def _fast_sim_norm(na: str, ta: frozenset, nb: str, tb: frozenset) -> float:
 
 
 def _index_keys(norm_s: str) -> Set[str]:
-    """Ключи для инвертированного индекса (токены >= 3 символов + 4-буквенные префиксы)."""
     keys: Set[str] = set()
     toks = [t for t in norm_s.split() if len(t) >= 3]
     for t in toks:
@@ -172,10 +200,7 @@ def _index_keys(norm_s: str) -> Set[str]:
 
 
 class _IndexedRecords:
-    """
-    Быстрый инвертированный индекс по записям результатов (Fonbet / ESPN / NHL / Odds API).
-    Сокращает поиск матча среди 15 000+ записей с ~3.1 с до ~0.1–0.5 мс!
-    """
+    """Быстрый инвертированный индекс по записям результатов (Fonbet / ESPN / NHL / Odds API)."""
 
     def __init__(self, records: List[dict], h_key: str = "home", a_key: str = "away"):
         self.records: List[dict] = []
@@ -210,52 +235,49 @@ class _IndexedRecords:
         t = frozenset(extract_special_tags(raw_name))
         k = _index_keys(n)
         res = (n, t, k)
-        if len(self._norm_cache) < 40000:
+        if len(self._norm_cache) < 50000:
             self._norm_cache[raw_name] = res
         return res
 
     def _get_candidates(self, keys_h: Set[str], keys_a: Set[str]) -> Set[int]:
-        """Сначала берём пересечение точных токенов дома/гости; если пусто — префиксы / редкие токены."""
         exact_h = [k for k in keys_h if not k.startswith("p:")]
         exact_a = [k for k in keys_a if not k.startswith("p:")]
 
         set_h: Set[int] = set()
         for k in exact_h:
             lst = self.idx.get(k)
-            if lst and len(lst) <= 400:
+            if lst and len(lst) <= 450:
                 set_h.update(lst)
         set_a: Set[int] = set()
         for k in exact_a:
             lst = self.idx.get(k)
-            if lst and len(lst) <= 400:
+            if lst and len(lst) <= 450:
                 set_a.update(lst)
 
         cands = set_h & set_a
         if cands:
             return cands
 
-        # Fallback 1: объединение не-общих редких точных токенов (ограниченный размер)
         for k in exact_h + exact_a:
             if k in GENERIC_INDEX_TOKENS:
                 continue
             lst = self.idx.get(k)
-            if lst and len(lst) <= 120:
+            if lst and len(lst) <= 150:
                 cands.update(lst)
         if cands:
             return cands
 
-        # Fallback 2: пересечение 4-буквенных префиксов (ловит опечатки и транслитерацию вроде Villach/Fillah)
         ph_set: Set[int] = set()
         for k in keys_h:
             if k.startswith("p:"):
                 lst = self.prefix_idx.get(k)
-                if lst and len(lst) <= 500:
+                if lst and len(lst) <= 600:
                     ph_set.update(lst)
         pa_set: Set[int] = set()
         for k in keys_a:
             if k.startswith("p:"):
                 lst = self.prefix_idx.get(k)
-                if lst and len(lst) <= 500:
+                if lst and len(lst) <= 600:
                     pa_set.update(lst)
         return (ph_set & pa_set) if (ph_set and pa_set) else set()
 
@@ -295,9 +317,8 @@ class _IndexedRecords:
 
         for pos in cands:
             m_nh, m_th, m_na, m_ta, m_date, m_ts = self.meta[pos]
-            # Защита от путаницы спаренных матчей соседних дней
             if ko_ts is not None and m_ts is not None:
-                if abs(m_ts - ko_ts) > 36 * 3600:
+                if abs(m_ts - ko_ts) > 30 * 3600:
                     continue
             elif ko_dt is not None and m_date:
                 try:
@@ -327,7 +348,10 @@ class _IndexedRecords:
 
 
 def _extract_fonbet_events_list(data: object) -> List[dict]:
-    """Извлекает события из любого формата ответа Fonbet Results (v1 list/dict, v2 sections/events, data wrapper)."""
+    """
+    Извлекает события из любого формата Fonbet Results БЕЗ дедупликации по `id`,
+    поскольку в `results.json.php` поле `id` — локальный счётчик ('1','2','3'...).
+    """
     if isinstance(data, list):
         return [x for x in data if isinstance(x, dict)]
     if not isinstance(data, dict):
@@ -339,30 +363,23 @@ def _extract_fonbet_events_list(data: object) -> List[dict]:
             break
 
     out: List[dict] = []
-    seen_ids = set()
 
-    def _add(ev_obj: dict, fallback_id=None):
+    def _push(ev_obj: dict, fallback_id=None):
         if not isinstance(ev_obj, dict):
             return
-        eid = ev_obj.get("id") or ev_obj.get("eventId") or fallback_id
-        if eid is not None:
-            key = str(eid)
-            if key in seen_ids:
-                return
-            seen_ids.add(key)
-            if ev_obj.get("id") is None:
-                ev_obj = dict(ev_obj)
-                ev_obj["id"] = eid
+        if ev_obj.get("id") is None and ev_obj.get("eventId") is None and fallback_id is not None:
+            ev_obj = dict(ev_obj)
+            ev_obj["id"] = fallback_id
         out.append(ev_obj)
 
     evs = data.get("events")
     if isinstance(evs, list):
         for item in evs:
-            _add(item)
+            _push(item)
     elif isinstance(evs, dict):
         for k, item in evs.items():
             if isinstance(item, dict):
-                _add(item, fallback_id=k)
+                _push(item, fallback_id=k)
 
     for sec in data.get("sections") or []:
         if not isinstance(sec, dict):
@@ -370,23 +387,29 @@ def _extract_fonbet_events_list(data: object) -> List[dict]:
         sevs = sec.get("events")
         if isinstance(sevs, list):
             for item in sevs:
-                if isinstance(item, dict):
-                    _add(item)
+                _push(item)
         elif isinstance(sevs, dict):
             for k, item in sevs.items():
                 if isinstance(item, dict):
-                    _add(item, fallback_id=k)
+                    _push(item, fallback_id=k)
 
     return out
 
 
 def _parse_fonbet_event_rec(ev: dict, line_date: str = "") -> Optional[dict]:
-    eid_raw = ev.get("id") or ev.get("eventId")
-    if eid_raw is None:
-        return None
-    try:
-        eid = int(str(eid_raw).strip())
-    except ValueError:
+    name = str(ev.get("name") or "").strip()
+    t1 = str(ev.get("team1") or ev.get("home") or "").strip()
+    t2 = str(ev.get("team2") or ev.get("away") or "").strip()
+
+    if (not t1 or not t2) and name:
+        nlow = name.lower()
+        if any(bad in nlow for bad in BAD_STAT_NAMES):
+            return None
+        parts = TEAM_SPLIT_RE.split(name, maxsplit=1)
+        if len(parts) == 2:
+            t1, t2 = parts[0].strip(), parts[1].strip()
+
+    if not t1 or not t2:
         return None
 
     st = ev.get("status")
@@ -414,13 +437,15 @@ def _parse_fonbet_event_rec(ev: dict, line_date: str = "") -> Optional[dict]:
     if not is_done:
         return None
 
-    name = str(ev.get("name") or "").strip()
-    t1 = str(ev.get("team1") or ev.get("home") or "").strip()
-    t2 = str(ev.get("team2") or ev.get("away") or "").strip()
-    if (not t1 or not t2) and name:
-        parts = TEAM_SPLIT_RE.split(name, maxsplit=1)
-        if len(parts) == 2:
-            t1, t2 = parts[0].strip(), parts[1].strip()
+    eid_val: Optional[int] = None
+    eid_raw = ev.get("eventId") or ev.get("id")
+    if eid_raw is not None:
+        try:
+            cand_id = int(str(eid_raw).strip())
+            if cand_id >= REAL_FONBET_ID_MIN:
+                eid_val = cand_id
+        except ValueError:
+            pass
 
     start_ts: Optional[int] = None
     raw_ts = ev.get("startTime") or ev.get("start_time")
@@ -430,11 +455,14 @@ def _parse_fonbet_event_rec(ev: dict, line_date: str = "") -> Optional[dict]:
         except (TypeError, ValueError):
             pass
 
+    extra_note = " ".join(str(ev.get(k) or "") for k in ("comment", "comment1", "comment2", "comment3")).strip()
+
     return {
-        "id": eid,
+        "id": eid_val,
         "status": st,
         "score": score_s,
-        "name": name,
+        "extra_note": extra_note,
+        "name": name or f"{t1} - {t2}",
         "team1": t1,
         "team2": t2,
         "line_date": line_date,
@@ -447,8 +475,8 @@ def fetch_fonbet_results_for_dates(
     diag: Optional[dict] = None,
 ) -> Tuple[Dict[int, dict], List[dict]]:
     """
-    Возвращает ({event_id: rec}, [deduplicated_finished_recs]).
-    Переиспользует keep-alive Session и дедуплицирует события между датами.
+    Возвращает ({real_fonbet_event_id: rec}, [all_unique_match_recs]).
+    НЕ теряет события из-за локального счётчика `id` ('1','2','3'...) в results.json.php!
     """
     attempts = [(config.PROXY_FONBET, True)] if config.PROXY_FONBET else [("", False), ("", True)]
     sessions: Dict[Tuple[str, bool], requests.Session] = {}
@@ -467,15 +495,18 @@ def fetch_fonbet_results_for_dates(
         return sessions[k]
 
     by_id: Dict[int, dict] = {}
+    all_recs: List[dict] = []
+    seen_keys: Set[tuple] = set()
     sticky_cfg: Optional[Tuple[str, str, bool]] = None
     errors_log: List[str] = []
     raw_samples: List[dict] = []
+    per_date_counts: Dict[str, int] = {}
 
     def _try_fetch(url_tpl: str, dstr: str, proxy_url: str, use_env: bool) -> Tuple[int, str]:
         sess = _get_sess(proxy_url, use_env)
         url = url_tpl.format(date=dstr)
         try:
-            r = sess.get(url, timeout=(6, 14))
+            r = sess.get(url, timeout=(6, 15))
             if r.status_code != 200:
                 return 0, f"HTTP {r.status_code}"
             data = r.json()
@@ -486,16 +517,22 @@ def fetch_fonbet_results_for_dates(
             added = 0
             for ev in ev_list:
                 rec = _parse_fonbet_event_rec(ev, line_date=dstr)
-                if rec:
-                    if len(raw_samples) < 3 and rec["id"] not in by_id:
-                        raw_samples.append({
-                            k: ev.get(k) for k in list(ev.keys())[:10]
-                        })
+                if not rec:
+                    continue
+                if len(raw_samples) < 2:
+                    raw_samples.append({k: ev.get(k) for k in list(ev.keys())[:10]})
+                dkey = (rec["line_date"], rec["start_ts"], rec["team1"].lower(), rec["team2"].lower(), rec["score"])
+                if dkey in seen_keys:
+                    continue
+                seen_keys.add(dkey)
+                all_recs.append(rec)
+                if rec["id"] is not None:
                     by_id[rec["id"]] = rec
-                    added += 1
+                added += 1
             if added == 0:
                 sample_ev = ev_list[0] if isinstance(ev_list[0], dict) else {}
-                return 0, f"HTTP 200 parsed=0/{len(ev_list)} (keys={list(sample_ev.keys())[:8]}, st={sample_ev.get('status')}, sc={sample_ev.get('score')})"
+                return 0, f"HTTP 200 parsed=0/{len(ev_list)} (keys={list(sample_ev.keys())[:8]})"
+            per_date_counts[dstr] = per_date_counts.get(dstr, 0) + added
             return added, f"OK ({added})"
         except Exception as exc:
             return 0, f"{type(exc).__name__}: {str(exc)[:60]}"
@@ -534,16 +571,17 @@ def fetch_fonbet_results_for_dates(
                 pass
 
     if diag is not None:
-        diag["fonbet_events"] = len(by_id)
+        diag["fonbet_events"] = len(all_recs)
+        diag["fonbet_real_ids"] = len(by_id)
+        diag["fonbet_per_date"] = per_date_counts
         diag["fonbet_errors"] = errors_log
         diag["fonbet_raw_samples"] = raw_samples
-    if not by_id and errors_log:
+    if not all_recs and errors_log:
         logger.warning("Fonbet results returned 0 events: %s", " | ".join(errors_log[:3]))
-    return by_id, list(by_id.values())
+    return by_id, all_recs
 
 
 def fetch_nhl_official_scores(dates: List[str]) -> List[dict]:
-    """Бесплатный официальный NHL API (api-web.nhle.com/v1/score/{date}) с точным REG vs OT/SO."""
     sess = make_session(config.PROXY_FOREIGN)
     results: List[dict] = []
     seen = set()
@@ -595,13 +633,29 @@ def fetch_nhl_official_scores(dates: List[str]) -> List[dict]:
 def _fetch_one_espn(sport: str, lg: str, extra_qs: str, dstr: str) -> List[dict]:
     sess = make_session(config.PROXY_FOREIGN)
     url = f"https://site.api.espn.com/apis/site/v2/sports/{lg}/scoreboard?dates={dstr}{extra_qs}"
-    out: List[dict] = []
     line_date = f"{dstr[:4]}-{dstr[4:6]}-{dstr[6:8]}" if len(dstr) == 8 else ""
     try:
-        r = sess.get(url, timeout=(5, 8))
-        if r.status_code != 200:
-            return out
-        for ev in r.json().get("events") or []:
+        data = None
+        for attempt in range(2):
+            try:
+                r = sess.get(url, timeout=(6, 15))
+                if r.status_code == 200:
+                    data = r.json()
+                    break
+                if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    time.sleep(0.6)
+                    continue
+                return []
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.6)
+                    continue
+                return []
+        if not data:
+            return []
+
+        out: List[dict] = []
+        for ev in data.get("events") or []:
             comps = ev.get("competitions") or []
             if not comps:
                 continue
@@ -629,7 +683,7 @@ def _fetch_one_espn(sport: str, lg: str, extra_qs: str, dstr: str) -> List[dict]
 
             reg_hs, reg_as = hs, as_
             detail = (st_type.get("shortDetail") or "").lower()
-            if any(k in detail for k in ("ot", "so", "pen", "aet")):
+            if OT_MARKER_RE.search(detail):
                 h_ls = home_t.get("linescores") or []
                 a_ls = away_t.get("linescores") or []
                 reg_periods = 3 if sport == "hockey" else (2 if sport == "soccer" else 4)
@@ -650,14 +704,12 @@ def _fetch_one_espn(sport: str, lg: str, extra_qs: str, dstr: str) -> List[dict]
                 "line_date": line_date,
                 "score_str": f"{hs}:{as_}" + (f" (reg {reg_hs}:{reg_as})" if (hs, as_) != (reg_hs, reg_as) else ""),
             })
-    except Exception:
         return out
     finally:
         sess.close()
-    return out
 
 
-def fetch_espn_finished_for_sport(sport: str, dates_yyyymmdd: List[str], max_workers: int = 8) -> List[dict]:
+def fetch_espn_finished_for_sport(sport: str, dates_yyyymmdd: List[str], max_workers: int = 4) -> List[dict]:
     leagues = ESPN_LEAGUES.get(sport, [])
     if not leagues or not dates_yyyymmdd:
         return []
@@ -796,7 +848,7 @@ def _resolve_match_score(
     feid = item.get("fonbet_event_id")
     if feid and int(feid) in fon_by_id:
         res = fon_by_id[int(feid)]
-        full_sc, reg_sc, sub_sc = parse_score_string(res["score"])
+        full_sc, reg_sc, sub_sc = parse_score_string(res["score"], res.get("extra_note", ""))
         if full_sc:
             res_tuple = (full_sc, reg_sc, sub_sc, res["score"], "AUTO_FONBET")
             score_cache[ckey] = res_tuple
@@ -811,7 +863,7 @@ def _resolve_match_score(
         if fon_idx.records:
             best_f, swapped = fon_idx.find_match(h_name, a_name, sport, min_pair_sim=0.76, ko_utc_str=ko_str)
             if best_f:
-                full_sc, reg_sc, sub_sc = parse_score_string(best_f["score"])
+                full_sc, reg_sc, sub_sc = parse_score_string(best_f["score"], best_f.get("extra_note", ""))
                 if full_sc:
                     if swapped:
                         full_sc, reg_sc, sub_sc = _swap_tuple(full_sc), _swap_tuple(reg_sc), _swap_tuple(sub_sc)
@@ -853,30 +905,34 @@ def _resolve_match_score(
 
 
 def run_settle_diagnostic(db: IceEdgeDB) -> str:
-    """Живая диагностика всех фидов результатов прямо на сервере (/debug_settle)."""
+    """Живая диагностика фидов по реальным датам зависших записей журнала (/debug_settle)."""
     t0 = time.monotonic()
     now_utc = dt.datetime.now(dt.timezone.utc)
-    d_today = now_utc.strftime("%Y-%m-%d")
-    d_yest = (now_utc - dt.timedelta(days=1)).strftime("%Y-%m-%d")
-    diag: dict = {}
-
-    fon_by_id, fon_all = fetch_fonbet_results_for_dates([d_yest, d_today], diag=diag)
-    fon_idx = _IndexedRecords(fon_all, h_key="team1", a_key="team2")
-    nhl_recs = fetch_nhl_official_scores([d_yest, d_today])
-    espn_dates = [d_yest.replace("-", ""), d_today.replace("-", "")]
-    espn_b = len(fetch_espn_finished_for_sport("basketball", espn_dates))
-    espn_s = len(fetch_espn_finished_for_sport("soccer", espn_dates))
+    cutoff = now_utc - dt.timedelta(minutes=95)
 
     pending_j = db.get_pending_journal()
-    cutoff = now_utc - dt.timedelta(minutes=95)
     stuck_j = []
+    stuck_dates: Set[str] = set()
     for j in pending_j:
         try:
             ko = dt.datetime.strptime(j["kickoff_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc)
             if ko <= cutoff:
                 stuck_j.append(j)
+                stuck_dates.add(ko.strftime("%Y-%m-%d"))
         except ValueError:
             pass
+
+    d_today = now_utc.strftime("%Y-%m-%d")
+    d_yest = (now_utc - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    check_dates = sorted(stuck_dates | {d_yest, d_today})[-MAX_FONBET_DATES_PER_CYCLE:]
+
+    diag: dict = {}
+    fon_by_id, fon_all = fetch_fonbet_results_for_dates(check_dates, diag=diag)
+    fon_idx = _IndexedRecords(fon_all, h_key="team1", a_key="team2")
+    nhl_recs = fetch_nhl_official_scores([d_yest, d_today])
+    espn_dates = [d_yest.replace("-", ""), d_today.replace("-", "")]
+    espn_b = len(fetch_espn_finished_for_sport("basketball", espn_dates, max_workers=4))
+    espn_s = len(fetch_espn_finished_for_sport("soccer", espn_dates, max_workers=4))
 
     id_hits = 0
     name_hits = 0
@@ -897,9 +953,12 @@ def run_settle_diagnostic(db: IceEdgeDB) -> str:
                     sample_hits.append(f"NAME: {j['match_name']} → {best_f.get('team1')} - {best_f.get('team2')} ({best_f['score']})")
 
     elapsed = time.monotonic() - t0
+    per_d = diag.get("fonbet_per_date") or {}
+    per_d_str = ", ".join(f"{k[5:]}:{v}" for k, v in sorted(per_d.items())) or "0"
     lines = [
-        f"🛠 <b>Диагностика авто-расчёта ({d_yest} .. {d_today} UTC, {elapsed:.1f}с)</b>",
-        f"• <b>Fonbet Results:</b> {len(fon_by_id)} событий",
+        f"🛠 <b>Диагностика авто-расчёта ({check_dates[0]} .. {check_dates[-1]} UTC, {elapsed:.1f}с)</b>",
+        f"• <b>Fonbet Results:</b> {len(fon_all)} матчей (без угловых/стат., реал. ID={len(fon_by_id)})",
+        f"  └ По датам: <code>{per_d_str}</code>",
         f"  └ Совпадений в журнале: по ID=<b>{id_hits}</b>, по имени=<b>{name_hits}</b> (из {len(stuck_j)})",
     ]
     if diag.get("fonbet_working_tpl"):
@@ -911,16 +970,23 @@ def run_settle_diagnostic(db: IceEdgeDB) -> str:
 
     raw_s = diag.get("fonbet_raw_samples") or []
     if raw_s:
-        lines.append("• <b>Сырой пример Фонбета:</b>")
-        for sm in raw_s[:2]:
-            txt = str(sm)[:220]
-            lines.append(f"  <code>{html_lib.escape(txt)}</code>")
+        lines.append("• <b>Пример матча Фонбета:</b>")
+        lines.append(f"  <code>{html_lib.escape(str(raw_s[0])[:220])}</code>")
 
     if stuck_j:
-        lines.append("• <b>Пример зависших в журнале:</b>")
-        for sm_j in stuck_j[:2]:
+        uniq_stuck = []
+        seen_sm = set()
+        for sm_j in stuck_j:
+            mk = (sm_j.get("match_name"), sm_j.get("kickoff_utc"))
+            if mk not in seen_sm:
+                seen_sm.add(mk)
+                uniq_stuck.append(sm_j)
+            if len(uniq_stuck) >= 3:
+                break
+        lines.append("• <b>Уникальные зависшие в журнале:</b>")
+        for sm_j in uniq_stuck:
             lines.append(
-                f"  <code>id={sm_j.get('fonbet_event_id')} | {html_lib.escape(str(sm_j.get('match_name')))} ({sm_j.get('kickoff_utc')})</code>"
+                f"  <code>{html_lib.escape(str(sm_j.get('sport')))} | {html_lib.escape(str(sm_j.get('match_name')))} ({sm_j.get('kickoff_utc')})</code>"
             )
 
     if sample_hits:
@@ -929,17 +995,13 @@ def run_settle_diagnostic(db: IceEdgeDB) -> str:
             lines.append(f"  • <code>{html_lib.escape(sh[:140])}</code>")
 
     lines.append(f"• <b>NHL Official API:</b> {len(nhl_recs)} матчей")
-    lines.append(f"• <b>ESPN API (параллельно):</b> баскетбол={espn_b}, футбол={espn_s}")
+    lines.append(f"• <b>ESPN API:</b> баскетбол={espn_b}, футбол={espn_s}")
     lines.append(f"• <b>Odds API /scores:</b> {'ВКЛ' if config.ODDS_API_SCORES_ENABLED else 'только личные (free)'}")
     lines.append(f"• <b>Посл. расчёт:</b> <code>{html_lib.escape(db.get_meta('last_settle_diag', 'ещё не было'))}</code>")
     return "\n".join(lines)
 
 
 def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
-    """
-    Рассчитывает личные tracked_bets И фоновый signal_journal за один быстрый проход
-    (Fonbet Results -> NHL Official API -> параллельный ESPN -> The Odds API /scores).
-    """
     t0 = time.monotonic()
     pending_bets = db.get_pending_bets()
     pending_journal = db.get_pending_journal()
@@ -988,7 +1050,6 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
     if not eligible_bets and not eligible_journal:
         return [], 0
 
-    # Ограничиваем цикл последними MAX_FONBET_DATES_PER_CYCLE (5) датами (приоритет: личные ставки + свежие дни)
     today_s = now_utc.strftime("%Y-%m-%d")
     combined_dates = list(sorted(bet_dates))
     for d in sorted(journal_dates, reverse=True):
@@ -1010,7 +1071,7 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
     for sp, dset in dates_by_sport.items():
         if sp in ESPN_LEAGUES:
             sp_dates = sorted({d.replace("-", "") for d in dset})[-4:]
-            recs = fetch_espn_finished_for_sport(sp, sp_dates, max_workers=8)
+            recs = fetch_espn_finished_for_sport(sp, sp_dates, max_workers=4)
             if recs:
                 espn_idx_by_sport[sp] = _IndexedRecords(recs)
                 espn_total += len(recs)
@@ -1049,7 +1110,6 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
         for sp, rlist in oapi_raw.items():
             if rlist:
                 oapi_idx_by_sport[sp] = _IndexedRecords(rlist)
-        # Инвалидируем только промахи кэша, чтобы добрать Odds API
         score_cache = {k: v for k, v in score_cache.items() if v[0] is not None}
 
     for b in remaining_bets:
@@ -1086,7 +1146,7 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
 
     elapsed = time.monotonic() - t0
     src_str = ",".join(f"{k.replace('AUTO_', '')}:{v}" for k, v in sorted(src_counts.items())) or "0"
-    diag_msg = f"fon={len(fon_by_id)}, nhl={len(nhl_recs)}, espn={espn_total}, j+={journal_settled} ({src_str}), {elapsed:.1f}s"
+    diag_msg = f"fon={len(fon_all)}, nhl={len(nhl_recs)}, espn={espn_total}, j+={journal_settled} ({src_str}), {elapsed:.1f}s"
     logger.info("auto_settle_pending done: %s", diag_msg)
     db.set_meta("last_settle_diag", diag_msg)
     return settled_out, journal_settled
