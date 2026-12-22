@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Автоматический сборщик результатов v1.5 (3 уровня покрытия):
-1. Основной источник: Fonbet Results JSON (обновлённые зеркала v2/getByDate + results.json.php,
-   поддержка всех 11 видов спорта + извлечение очков/геймов из скобок для волейбола и тенниса).
-2. Второй источник: расширенный ESPN Public Scoreboard API (NBA, NCAAB, NHL, NFL, MLB, 30+ футбольных лиг).
-3. Третий источник: The Odds API /scores (Евролига, гандбольная Бундеслига, SHL, Liiga, AHL и топ-лиги).
-4. Точный грейдинг 1X2, ML, 1X/X2, SPREAD (включая целые возвраты) и TOTAL (в т.ч. очки волейбола и геймы тенниса).
+Автоматический сборщик результатов v1.5.2 (4 уровня покрытия + живая диагностика):
+1. Fonbet Results JSON: все рабочие зеркала (line01w/02w/06w/07w + clientsapi01w/02w/51w),
+   форматы v2/getByDate (с scopeMarket=1600 и без) + results.json.php (en + ru, т.к. сшивка
+   по fonbet_event_id не зависит от языка!), sticky-кэш рабочего зеркала и разбор всех форматов JSON.
+2. Расширенный ESPN Public Scoreboard API (NBA, NCAAB, NBL, NHL, NFL, MLB, 38+ футбольных лиг).
+3. Официальный бесплатный NHL API (api-web.nhle.com/v1/score/{date}) с точным разделением REG vs OT/SO.
+4. Резервный The Odds API /scores (Евролига, гандбол Бундеслига, SHL, Liiga, AHL и топ-лиги).
+5. Точный грейдинг 1X2, ML, 1X/X2, SPREAD (включая возвраты) и TOTAL (в т.ч. очки волейбола и геймы тенниса).
 """
 
 import datetime as dt
+import logging
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -18,14 +21,25 @@ from db import IceEdgeDB
 import odds_api
 from scanner import make_session, parse_market_line_from_key, team_similarity
 
+logger = logging.getLogger("ice_edge_bot")
+
+# Все рабочие зеркала и пути Fonbet Results (en + ru: ID-сшивка по fonbet_event_id не зависит от языка!)
 FONBET_RESULTS_URLS = [
-    "https://clientsapi01w.bk6bba-resources.com/results/v2/getByDate?lang=en&lineDate={date}",
-    "https://clientsapi02w.bk6bba-resources.com/results/v2/getByDate?lang=en&lineDate={date}",
-    "https://line01w.bk6bba-resources.com/results/v2/getByDate?lang=en&lineDate={date}",
-    "https://clientsapi01w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
-    "https://clientsapi02w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
     "https://line01w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
     "https://line02w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
+    "https://line06w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
+    "https://line07w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
+    "https://clientsapi01w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
+    "https://clientsapi02w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
+    "https://clientsapi51w.bk6bba-resources.com/results/results.json.php?locale=en&lineDate={date}",
+    "https://line01w.bk6bba-resources.com/results/v2/getByDate?lang=en&lineDate={date}&scopeMarket=1600",
+    "https://line02w.bk6bba-resources.com/results/v2/getByDate?lang=en&lineDate={date}&scopeMarket=1600",
+    "https://clientsapi01w.bk6bba-resources.com/results/v2/getByDate?lang=en&lineDate={date}&scopeMarket=1600",
+    "https://clientsapi02w.bk6bba-resources.com/results/v2/getByDate?lang=en&lineDate={date}&scopeMarket=1600",
+    "https://line01w.bk6bba-resources.com/results/results.json.php?locale=ru&lineDate={date}",
+    "https://clientsapi01w.bk6bba-resources.com/results/results.json.php?locale=ru&lineDate={date}",
+    "https://line01w.bk6bba-resources.com/results/v2/getByDate?lang=ru&lineDate={date}&scopeMarket=1600",
+    "https://clientsapi01w.bk6bba-resources.com/results/v2/getByDate?lang=ru&lineDate={date}&scopeMarket=1600",
 ]
 
 ESPN_LEAGUES = {
@@ -34,6 +48,7 @@ ESPN_LEAGUES = {
         ("basketball/mens-college-basketball", "&groups=50&limit=300"),
         ("basketball/womens-college-basketball", "&groups=50&limit=200"),
         ("basketball/wnba", ""),
+        ("basketball/nbl", ""),
     ],
     "hockey": [
         ("hockey/nhl", ""),
@@ -42,27 +57,37 @@ ESPN_LEAGUES = {
     "nfl": [("football/nfl", "")],
     "baseball": [("baseball/mlb", "")],
     "soccer": [
-        ("soccer/eng.1", ""), ("soccer/eng.2", ""), ("soccer/eng.fa", ""), ("soccer/eng.league_cup", ""),
+        ("soccer/eng.1", ""), ("soccer/eng.2", ""), ("soccer/eng.3", ""), ("soccer/eng.4", ""),
+        ("soccer/eng.5", ""), ("soccer/eng.fa", ""), ("soccer/eng.league_cup", ""), ("soccer/eng.trophy", ""),
         ("soccer/esp.1", ""), ("soccer/esp.2", ""), ("soccer/esp.copa_del_rey", ""),
-        ("soccer/ita.1", ""), ("soccer/ita.2", ""),
+        ("soccer/ita.1", ""), ("soccer/ita.2", ""), ("soccer/ita.super_cup", ""),
         ("soccer/ger.1", ""), ("soccer/ger.2", ""),
         ("soccer/fra.1", ""), ("soccer/fra.2", ""),
         ("soccer/ned.1", ""), ("soccer/por.1", ""), ("soccer/bel.1", ""),
         ("soccer/tur.1", ""), ("soccer/gre.1", ""), ("soccer/sui.1", ""),
         ("soccer/sco.1", ""), ("soccer/aut.1", ""), ("soccer/den.1", ""),
         ("soccer/swe.1", ""), ("soccer/nor.1", ""), ("soccer/rus.1", ""),
+        ("soccer/rou.1", ""), ("soccer/isr.1", ""), ("soccer/rsa.1", ""),
         ("soccer/usa.1", ""), ("soccer/mex.1", ""), ("soccer/bra.1", ""),
         ("soccer/arg.1", ""), ("soccer/aus.1", ""), ("soccer/ksa.1", ""),
+        ("soccer/jpn.1", ""), ("soccer/ind.1", ""),
         ("soccer/uefa.champions", ""), ("soccer/uefa.europa", ""), ("soccer/uefa.europa.conf", ""),
     ],
 }
 
 SCORE_PAIR_RE = re.compile(r"(\d+)\s*[:\-]\s*(\d+)")
+TEAM_SPLIT_RE = re.compile(r"\s+[\-–—]\s+|\s+vs\.?\s+", re.IGNORECASE)
 
 
 def parse_score_string(
     raw: str,
 ) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """
+    Парсит строку счёта вроде:
+    - '3:2 (1:0, 0:1, 1:1, 1:0) OT' -> full=(3,2), reg=(2,2), sub=(3,2)
+    - '3:1 (25:20, 22:25, 25:18, 25:19)' -> full=(3,1), reg=(3,1), sub=(97,82)
+    - '2:1 (6:4, 4:6, 7:5)' -> full=(2,1), reg=(2,1), sub=(17,15)
+    """
     if not raw:
         return None, None, None
     s = str(raw).strip()
@@ -81,12 +106,12 @@ def parse_score_string(
             s2 = sum(int(b) for _, b in parts)
             sub = (s1, s2)
         low = s.lower()
-        if any(k in low for k in ("ot", "so", "pen", "ap", "et", "от", "бул", "пен")) and len(parts) >= 4:
+        if any(k in low for k in ("ot", "so", "pen", "ap", "et", "от", "бул", "пен", "дв")) and len(parts) >= 4:
             r1 = sum(int(a) for a, _ in parts[:3])
             r2 = sum(int(b) for _, b in parts[:3])
             if r1 == r2:
                 reg = (r1, r2)
-        elif any(k in low for k in ("ot", "so", "pen", "ap", "et", "от", "бул", "пен")) and len(parts) == 3:
+        elif any(k in low for k in ("ot", "so", "pen", "ap", "et", "от", "бул", "пен", "дв")) and len(parts) == 3:
             r1 = sum(int(a) for a, _ in parts[:2])
             r2 = sum(int(b) for _, b in parts[:2])
             if r1 == r2:
@@ -94,80 +119,239 @@ def parse_score_string(
     return full, reg, sub
 
 
-def _extract_fonbet_events_list(data: dict) -> List[dict]:
+def _extract_fonbet_events_list(data: object) -> List[dict]:
+    """Извлекает события из любого формата ответа Fonbet Results (v1 list/dict, v2 sections/events, data wrapper)."""
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
     if not isinstance(data, dict):
         return []
+
+    # Разворачиваем обёртку {"data": ...} или {"result": ...}
+    for wrap_key in ("data", "result"):
+        if isinstance(data.get(wrap_key), dict) and "events" in data[wrap_key]:
+            data = data[wrap_key]
+            break
+
+    out: List[dict] = []
+    seen_ids = set()
+
+    def _add(ev_obj: dict, fallback_id=None):
+        if not isinstance(ev_obj, dict):
+            return
+        eid = ev_obj.get("id") or ev_obj.get("eventId") or fallback_id
+        if eid is not None:
+            key = str(eid)
+            if key in seen_ids:
+                return
+            seen_ids.add(key)
+            if ev_obj.get("id") is None:
+                ev_obj = dict(ev_obj)
+                ev_obj["id"] = eid
+        out.append(ev_obj)
+
     evs = data.get("events")
     if isinstance(evs, list):
-        return evs
-    if isinstance(evs, dict):
-        return list(evs.values())
-    collected: List[dict] = []
+        for item in evs:
+            _add(item)
+    elif isinstance(evs, dict):
+        for k, item in evs.items():
+            if isinstance(item, dict):
+                _add(item, fallback_id=k)
+
     for sec in data.get("sections") or []:
-        if isinstance(sec, dict) and isinstance(sec.get("events"), list):
-            collected.extend(sec["events"])
-    return collected
+        if not isinstance(sec, dict):
+            continue
+        sevs = sec.get("events")
+        if isinstance(sevs, list):
+            for item in sevs:
+                if isinstance(item, dict):
+                    _add(item)
+        elif isinstance(sevs, dict):
+            for k, item in sevs.items():
+                if isinstance(item, dict):
+                    _add(item, fallback_id=k)
+
+    return out
 
 
-def fetch_fonbet_results_for_dates(dates: List[str]) -> Tuple[Dict[int, dict], List[dict]]:
-    sess = make_session(config.PROXY_FONBET)
-    if not config.PROXY_FONBET:
-        sess.trust_env = False
-    sess.headers.update({"Origin": "https://fon.bet", "Referer": "https://fon.bet/"})
+def _parse_fonbet_event_rec(ev: dict) -> Optional[dict]:
+    eid_raw = ev.get("id") or ev.get("eventId")
+    if eid_raw is None:
+        return None
+    try:
+        eid = int(str(eid_raw).strip())
+    except ValueError:
+        return None
 
+    st = ev.get("status")
+    st_str = str(st).strip().lower() if st is not None else ""
+    # Отсекаем явно неначавшиеся / лайв / отменённые матчи
+    if st in (1, 2, 4, "1", "2", "4") or st_str in ("planned", "live", "active", "canceled", "cancelled", "postponed", "abandoned"):
+        return None
+
+    score = ev.get("score") or ev.get("scoreComment") or ev.get("result") or ev.get("extraScore") or ""
+    if not score and ev.get("score1") is not None and ev.get("score2") is not None:
+        score = f"{ev['score1']}:{ev['score2']}"
+        if ev.get("comment"):
+            score = f"{score} ({ev['comment']})"
+    elif score and ev.get("comment") and "(" not in str(score):
+        score = f"{score} ({ev['comment']})"
+
+    score_s = str(score).strip()
+    if not score_s or not SCORE_PAIR_RE.search(score_s):
+        return None
+
+    is_done = (
+        st in (3, "3", "finished", "ended", "completed", "done")
+        or st_str in ("3", "finished", "ended", "completed", "done")
+        or (st is None)
+    )
+    if not is_done:
+        return None
+
+    name = str(ev.get("name") or "").strip()
+    t1 = str(ev.get("team1") or ev.get("home") or "").strip()
+    t2 = str(ev.get("team2") or ev.get("away") or "").strip()
+    if (not t1 or not t2) and name:
+        parts = TEAM_SPLIT_RE.split(name, maxsplit=1)
+        if len(parts) == 2:
+            t1, t2 = parts[0].strip(), parts[1].strip()
+
+    return {
+        "id": eid,
+        "status": st,
+        "score": score_s,
+        "name": name,
+        "team1": t1,
+        "team2": t2,
+    }
+
+
+def fetch_fonbet_results_for_dates(
+    dates: List[str],
+    diag: Optional[dict] = None,
+) -> Tuple[Dict[int, dict], List[dict]]:
+    """
+    Возвращает ({event_id: rec}, [all_finished_recs]) для поиска по ID и резервного поиска по именам.
+    Использует тот же маршрут прокси/direct->env, что и fetch_fonbet_all в scanner.py.
+    """
+    attempts = [(config.PROXY_FONBET, True)] if config.PROXY_FONBET else [("", False), ("", True)]
     by_id: Dict[int, dict] = {}
     all_recs: List[dict] = []
+    sticky_cfg: Optional[Tuple[str, str, bool]] = None  # (url_tpl, proxy_url, use_env)
+    errors_log: List[str] = []
+
+    def _try_fetch(url_tpl: str, dstr: str, proxy_url: str, use_env: bool) -> Tuple[int, str]:
+        sess = make_session(proxy_url)
+        sess.trust_env = use_env
+        sess.headers.update({
+            "Origin": "https://fon.bet",
+            "Referer": "https://fon.bet/",
+            "Accept-Encoding": "gzip, deflate",
+        })
+        url = url_tpl.format(date=dstr)
+        try:
+            r = sess.get(url, timeout=(8, 18))
+            if r.status_code != 200:
+                return 0, f"HTTP {r.status_code}"
+            data = r.json()
+            ev_list = _extract_fonbet_events_list(data)
+            if not ev_list:
+                keys = list(data.keys())[:6] if isinstance(data, dict) else type(data).__name__
+                return 0, f"HTTP 200 empty (keys={keys})"
+            added = 0
+            for ev in ev_list:
+                rec = _parse_fonbet_event_rec(ev)
+                if rec:
+                    by_id[rec["id"]] = rec
+                    all_recs.append(rec)
+                    added += 1
+            if added == 0:
+                sample_ev = ev_list[0] if isinstance(ev_list[0], dict) else {}
+                return 0, f"HTTP 200 parsed=0/{len(ev_list)} (sample_keys={list(sample_ev.keys())[:8]}, st={sample_ev.get('status')}, sc={sample_ev.get('score')})"
+            return added, f"OK ({added})"
+        except Exception as exc:
+            return 0, f"{type(exc).__name__}: {str(exc)[:60]}"
 
     for dstr in dates:
-        for tpl in FONBET_RESULTS_URLS:
-            url = tpl.format(date=dstr)
-            try:
-                r = sess.get(url, timeout=(8, 18))
-                if r.status_code != 200:
-                    continue
-                data = r.json()
-                ev_list = _extract_fonbet_events_list(data)
-                if not ev_list:
-                    continue
-                added_here = 0
-                for ev in ev_list:
-                    if not isinstance(ev, dict):
-                        continue
-                    eid = ev.get("id") or ev.get("eventId")
-                    if eid is None:
-                        continue
-                    st = ev.get("status")
-                    st_str = str(st).lower() if st is not None else ""
-                    score = ev.get("score") or ev.get("scoreComment") or ev.get("result") or ""
-                    if not score and ev.get("score1") is not None and ev.get("score2") is not None:
-                        score = f"{ev['score1']}:{ev['score2']}"
-                        if ev.get("comment"):
-                            score = f"{score} ({ev['comment']})"
-                    is_done = (
-                        st in (3, "3", "finished", "ended")
-                        or st_str in ("3", "finished", "ended", "completed")
-                        or (bool(score) and st is None)
-                    )
-                    if is_done and score:
-                        rec = {
-                            "id": int(eid),
-                            "status": st,
-                            "score": str(score),
-                            "name": ev.get("name", ""),
-                            "team1": ev.get("team1", ""),
-                            "team2": ev.get("team2", ""),
-                        }
-                        if not rec["team1"] and " - " in rec["name"]:
-                            t1, t2 = rec["name"].split(" - ", 1)
-                            rec["team1"], rec["team2"] = t1.strip(), t2.strip()
-                        by_id[int(eid)] = rec
-                        all_recs.append(rec)
-                        added_here += 1
-                if added_here > 0:
-                    break
-            except Exception:
+        fetched_date = False
+        if sticky_cfg is not None:
+            tpl, p_url, u_env = sticky_cfg
+            cnt, msg = _try_fetch(tpl, dstr, p_url, u_env)
+            if cnt > 0:
+                fetched_date = True
                 continue
+
+        for p_url, u_env in attempts:
+            urls = FONBET_RESULTS_URLS if (not u_env or p_url) else FONBET_RESULTS_URLS[:6]
+            for tpl in urls:
+                cnt, msg = _try_fetch(tpl, dstr, p_url, u_env)
+                if cnt > 0:
+                    sticky_cfg = (tpl, p_url, u_env)
+                    fetched_date = True
+                    if diag is not None:
+                        diag["fonbet_working_tpl"] = tpl
+                        diag["fonbet_trust_env"] = u_env
+                    break
+                elif len(errors_log) < 8:
+                    short_host = tpl.split("/")[2].split(".")[0]
+                    short_path = tpl.split(".com/")[1].split("?")[0]
+                    errors_log.append(f"{dstr} {short_host}/{short_path} (env={u_env}): {msg}")
+            if fetched_date:
+                break
+
+    if diag is not None:
+        diag["fonbet_events"] = len(by_id)
+        diag["fonbet_errors"] = errors_log
+    if not by_id and errors_log:
+        logger.warning("Fonbet results returned 0 events: %s", " | ".join(errors_log[:3]))
     return by_id, all_recs
+
+
+def fetch_nhl_official_scores(dates: List[str]) -> List[dict]:
+    """Бесплатный официальный NHL API (api-web.nhle.com/v1/score/{date}) с точным REG vs OT/SO."""
+    sess = make_session(config.PROXY_FOREIGN)
+    results: List[dict] = []
+    seen = set()
+    for dstr in dates:
+        try:
+            r = sess.get(f"https://api-web.nhle.com/v1/score/{dstr}", timeout=12)
+            if r.status_code != 200:
+                continue
+            for g in r.json().get("games") or []:
+                state = str(g.get("gameState") or "").upper()
+                if state not in ("FINAL", "OFF"):
+                    continue
+                gid = g.get("id")
+                if gid in seen:
+                    continue
+                seen.add(gid)
+                ht = g.get("homeTeam") or {}
+                at = g.get("awayTeam") or {}
+                h_name = (ht.get("name") or {}).get("default") or ht.get("abbrev") or ""
+                a_name = (at.get("name") or {}).get("default") or at.get("abbrev") or ""
+                if not h_name or not a_name:
+                    continue
+                hs = int(ht.get("score", 0))
+                as_ = int(at.get("score", 0))
+                ptype = ((g.get("periodDescriptor") or {}).get("periodType") or "REG").upper()
+                if ptype in ("OT", "SO"):
+                    m = min(hs, as_)
+                    reg = (m, m)
+                else:
+                    reg = (hs, as_)
+                results.append({
+                    "sport": "hockey",
+                    "home": h_name,
+                    "away": a_name,
+                    "full": (hs, as_),
+                    "reg": reg,
+                    "sub": None,
+                    "score_str": f"{hs}:{as_}" + (f" ({ptype}, reg {reg[0]}:{reg[1]})" if ptype in ("OT", "SO") else ""),
+                })
+        except Exception:
+            continue
+    return results
 
 
 def fetch_espn_finished_for_sport(sport: str, dates_yyyymmdd: List[str]) -> List[dict]:
@@ -376,6 +560,7 @@ def _resolve_match_score(
     fon_by_id: Dict[int, dict],
     fon_all: List[dict],
     espn_by_sport: Dict[str, List[dict]],
+    nhl_recs: List[dict],
     oapi_by_sport: Dict[str, List[dict]],
 ) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]], Optional[Tuple[int, int]], str, str]:
     feid = item.get("fonbet_event_id")
@@ -398,6 +583,11 @@ def _resolve_match_score(
                     if swapped:
                         full_sc, reg_sc, sub_sc = _swap_tuple(full_sc), _swap_tuple(reg_sc), _swap_tuple(sub_sc)
                     return full_sc, reg_sc, sub_sc, best_f["score"], "AUTO_FONBET_NAME"
+
+        if item["sport"] == "hockey" and nhl_recs:
+            best_n, _ = _match_in_list(h_name, a_name, "hockey", nhl_recs, min_pair_sim=0.72)
+            if best_n:
+                return best_n["full"], best_n["reg"], None, best_n["score_str"], "AUTO_NHL"
 
         if item["sport"] in espn_by_sport:
             best_m, swapped = _match_in_list(
@@ -422,7 +612,53 @@ def _resolve_match_score(
     return None, None, None, "", ""
 
 
+def run_settle_diagnostic(db: IceEdgeDB) -> str:
+    """Живая диагностика всех 4 источников результатов прямо на сервере (/debug_settle)."""
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    d_today = now_utc.strftime("%Y-%m-%d")
+    d_yest = (now_utc - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    diag: dict = {}
+
+    fon_by_id, fon_all = fetch_fonbet_results_for_dates([d_yest, d_today], diag=diag)
+    nhl_recs = fetch_nhl_official_scores([d_yest, d_today])
+    espn_dates = [d_yest.replace("-", ""), d_today.replace("-", "")]
+    espn_b = len(fetch_espn_finished_for_sport("basketball", espn_dates))
+    espn_s = len(fetch_espn_finished_for_sport("soccer", espn_dates))
+
+    # Проверка, сколько зависших записей журнала бьётся по fonbet_event_id
+    pending_j = db.get_pending_journal()
+    cutoff = now_utc - dt.timedelta(minutes=95)
+    stuck_j = []
+    for j in pending_j:
+        try:
+            ko = dt.datetime.strptime(j["kickoff_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc)
+            if ko <= cutoff:
+                stuck_j.append(j)
+        except ValueError:
+            pass
+    id_hits = sum(1 for j in stuck_j if j.get("fonbet_event_id") and int(j["fonbet_event_id"]) in fon_by_id)
+
+    lines = [
+        f"🛠 <b>Диагностика авто-расчёта ({d_yest} .. {d_today} UTC)</b>",
+        f"• <b>Fonbet Results:</b> {len(fon_by_id)} событий (совпадений по ID в журнале: <b>{id_hits}/{len(stuck_j)}</b>)",
+    ]
+    if diag.get("fonbet_working_tpl"):
+        lines.append(f"  └ Рабочее зеркало: <code>{diag['fonbet_working_tpl']}</code> (env={diag.get('fonbet_trust_env')})")
+    elif diag.get("fonbet_errors"):
+        lines.append("  └ <b>Ошибки зеркал Фонбета:</b>")
+        for err in diag["fonbet_errors"][:5]:
+            lines.append(f"    • <code>{err}</code>")
+    lines.append(f"• <b>NHL Official API:</b> {len(nhl_recs)} матчей")
+    lines.append(f"• <b>ESPN API:</b> баскетбол={espn_b}, футбол={espn_s}")
+    lines.append(f"• <b>Odds API /scores:</b> {'ВКЛ' if config.ODDS_API_SCORES_ENABLED else 'только личные (free)'}")
+    return "\n".join(lines)
+
+
 def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
+    """
+    Рассчитывает личные tracked_bets И фоновый signal_journal за один проход API
+    (Fonbet Results -> NHL Official API -> ESPN -> The Odds API /scores).
+    """
     pending_bets = db.get_pending_bets()
     pending_journal = db.get_pending_journal()
     if not pending_bets and not pending_journal:
@@ -462,13 +698,16 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
     if not eligible_bets and not eligible_journal:
         return [], 0
 
+    # Берём до 10 уникальных дат, чтобы быстро разобрать весь накопившийся хвост
     combined_dates = list(sorted(bet_dates))
     for d in sorted(journal_dates, reverse=True):
         if d not in combined_dates:
             combined_dates.append(d)
-    sorted_dates = sorted(combined_dates[-7:])
+    sorted_dates = sorted(combined_dates[-10:])
 
-    fon_by_id, fon_all = fetch_fonbet_results_for_dates(sorted_dates)
+    diag: dict = {}
+    fon_by_id, fon_all = fetch_fonbet_results_for_dates(sorted_dates, diag=diag)
+    nhl_recs = fetch_nhl_official_scores(sorted_dates) if "hockey" in sports_needed else []
 
     espn_dates = sorted({d.replace("-", "") for d in sorted_dates})
     espn_by_sport: Dict[str, List[dict]] = {}
@@ -482,7 +721,9 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
     remaining_bets: List[dict] = []
 
     for b in eligible_bets:
-        full_sc, reg_sc, sub_sc, score_str, src = _resolve_match_score(b, fon_by_id, fon_all, espn_by_sport, oapi_by_sport)
+        full_sc, reg_sc, sub_sc, score_str, src = _resolve_match_score(
+            b, fon_by_id, fon_all, espn_by_sport, nhl_recs, oapi_by_sport
+        )
         if full_sc is None or reg_sc is None:
             remaining_bets.append(b)
             unresolved_personal_sports.add(b["sport"])
@@ -506,7 +747,9 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
         )
 
     for b in remaining_bets:
-        full_sc, reg_sc, sub_sc, score_str, src = _resolve_match_score(b, fon_by_id, fon_all, espn_by_sport, oapi_by_sport)
+        full_sc, reg_sc, sub_sc, score_str, src = _resolve_match_score(
+            b, fon_by_id, fon_all, espn_by_sport, nhl_recs, oapi_by_sport
+        )
         if full_sc is None or reg_sc is None:
             continue
         outcome = grade_bet(
@@ -520,7 +763,9 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
 
     journal_settled = 0
     for j in eligible_journal:
-        full_sc, reg_sc, sub_sc, score_str, src = _resolve_match_score(j, fon_by_id, fon_all, espn_by_sport, oapi_by_sport)
+        full_sc, reg_sc, sub_sc, score_str, src = _resolve_match_score(
+            j, fon_by_id, fon_all, espn_by_sport, nhl_recs, oapi_by_sport
+        )
         if full_sc is None or reg_sc is None:
             continue
         outcome = grade_bet(
@@ -531,4 +776,8 @@ def auto_settle_pending(db: IceEdgeDB) -> Tuple[List[dict], int]:
             db.settle_journal_entry(j["id"], outcome, final_score=score_str, source=src)
             journal_settled += 1
 
+    db.set_meta(
+        "last_settle_diag",
+        f"fon={len(fon_by_id)}, nhl={len(nhl_recs)}, espn={sum(len(v) for v in espn_by_sport.values())}, j+={journal_settled}",
+    )
     return settled_out, journal_settled

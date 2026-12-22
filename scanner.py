@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ICE-EDGE Scanner Engine v4.5.1 (Fonbet Hockey ML 7035/7036 + Extra Spread/Total Pairs + Euro/KHL Aliases):
+ICE-EDGE Scanner Engine v4.5.2 (Tight Radar -3.5% + Clean Solo EV+ + Fresh SHARP_CONSENSUS + NHL Specials Filter):
 Direct Pinnacle + Action Network + DraftKings + Fonbet -> DB + CSV (МСК+2).
 
 Обновления v4.3:
@@ -582,6 +582,9 @@ def parse_pinnacle_sport(
         if any(bad in lname_low for bad in ("corners", "bookings", "cards", "specials", "props", "series", "advance", "futures")):
             continue
         if is_virtual_sim(league_name) or is_virtual_sim(home_name) or is_virtual_sim(away_name):
+            continue
+        h_low, a_low = home_name.lower(), away_name.lower()
+        if any(bad in h_low or bad in a_low for bad in ("home goals", "away goals", "grand salami", "total goals", " games)")):
             continue
 
         effective_sport = sport_name
@@ -1848,8 +1851,8 @@ def build_tables(
                 an_diff = (an_mny - an_tkt) if (an_tkt is not None and an_mny is not None) else None
                 dk_diff = (dk_mny - dk_tkt) if (dk_tkt is not None and dk_mny is not None) else None
 
-                ext_fair, ext_books = odds_api.lookup_external_consensus(
-                    pe, mkey, side, ext_events or [], team_similarity
+                ext_fair, ext_books, ext_age_min = odds_api.lookup_external_consensus(
+                    pe, mkey, side, ext_events or [], team_similarity, now_epoch=now_epoch
                 )
                 ext_ev_pct: Optional[float] = None
                 ext_status = ""
@@ -1881,6 +1884,7 @@ def build_tables(
                     "_ext_books": ext_books,
                     "_ext_ev": ext_ev_pct,
                     "_ext_status": ext_status,
+                    "_ext_age_min": ext_age_min,
                     "_an_tkt": an_tkt,
                     "_an_mny": an_mny,
                     "_an_diff": an_diff,
@@ -2015,13 +2019,17 @@ def build_tables(
                 flags.append("MKT_DISAGREE")
                 baskets.append("MKT_DISAGREE")
 
-            # Корзина 7: SHARP_CONSENSUS (подтверждение независимым эталоном The Odds API)
+            # Корзина 7: SHARP_CONSENSUS (подтверждение свежим независимым эталоном The Odds API)
             ext_fair = rec["_ext_fair"]
             ext_books = rec["_ext_books"]
             ext_ev_pct = rec["_ext_ev"]
             ext_status = rec["_ext_status"]
+            ext_age_min = rec.get("_ext_age_min")
+            # Защита v1.5.2: отсекаем ложный SHARP_CONSENSUS по устаревшему кэшу (когда Pinnacle уже ушёл вверх против нас!)
+            ext_is_fresh = (ext_age_min is None) or (ext_age_min <= config.ODDS_API_MAX_AGE_SHARP_MIN)
+            pin_not_against = (drift_pct <= 2.0) and (drift_1h_pct is None or drift_1h_pct <= 1.5)
             has_sharp_consensus = False
-            if ext_books >= 1 and ext_ev_pct is not None:
+            if ext_books >= 1 and ext_ev_pct is not None and ext_is_fresh and pin_not_against:
                 if (ext_ev_pct >= 0.5 and ext_status in ("SHARPER", "AGREE")) or (
                     ext_status == "SHARPER"
                     and ev_pct is not None and ev_pct >= -2.0
@@ -2159,8 +2167,16 @@ def build_tables(
                 signals.append(r_clean)
             continue
 
-        # 1) Попадание в широкий радар (любая из 7 корзин при EV >= RADAR_MIN_EV (-5.5%) или OT_vs_REG)
-        if baskets_txt and ((not ev_is_num) or float(ev_val) >= config.RADAR_MIN_EV):
+        # Отсекаем слабые одиночные EV+ без подтверждений (confs==0 и EV < +2.5% — по базе давали -28.8% ROI)
+        is_weak_solo_ev = (
+            baskets_txt == "EV+"
+            and int(r["confirmations"]) == 0
+            and ev_is_num
+            and float(ev_val) < config.MIN_EV_SOLO_PCT
+        )
+
+        # 1) Попадание в радар (любая из 7 корзин при EV >= RADAR_MIN_EV (-3.5%) или OT_vs_REG)
+        if baskets_txt and not is_weak_solo_ev and ((not ev_is_num) or float(ev_val) >= config.RADAR_MIN_EV):
             if not (baskets_txt == "SHARP_MONEY" and r["split_conf"] == "CONFLICT"):
                 fkey = _market_family_key(r)
                 if fkey not in seen_radar_families:
@@ -2171,9 +2187,10 @@ def build_tables(
         ev_ok_steam = (not ev_is_num) or (float(ev_val) >= config.STEAM_RLM_MIN_EV)
         ev_ok_both = (not ev_is_num) or (float(ev_val) >= config.BOTH_SHARP_MIN_EV)
         ev_ok_contrarian = (not ev_is_num) or (float(ev_val) >= config.CONTRARIAN_SIGNAL_MIN_EV)
+        ev_ok_strict = ("EV+" in sig_txt) and (not is_weak_solo_ev)
 
         is_strict = (
-            "EV+" in sig_txt
+            ev_ok_strict
             or (("EARLY_STEAM" in sig_txt or "CONFIRMED_STEAM" in sig_txt or "STEAM" in sig_txt or "RLM" in sig_txt) and ev_ok_steam)
             or ("BOTH_SHARP" in sig_txt and ev_ok_both)
             or ("SHARP_CONSENSUS" in baskets_txt and r["confirmations"] >= 2 and ev_ok_both)

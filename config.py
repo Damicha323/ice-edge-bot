@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Конфигурация ICE-EDGE Telegram Bot v1.5 (Engine v4.5 — Consensus Odds API + Hockey 1X2/ML + Flexible EV+ + МСК+2)."""
+"""Конфигурация ICE-EDGE Telegram Bot v1.5.2 (Engine v4.5.2 — Fixed Fonbet Settler + Tight Radar EV -3.5% + Clean EV+ + Fresh Consensus)."""
 
 import datetime as dt
 import os
@@ -93,7 +93,7 @@ BOTH_SHARP_MIN_EV: float = _get_float("BOTH_SHARP_MIN_EV", -2.0)
 CONTRARIAN_SIGNAL_MIN_EV: float = _get_float("CONTRARIAN_SIGNAL_MIN_EV", -2.5)
 
 # Широкий радар для Ступени 1 AI (radar_latest.csv)
-RADAR_MIN_EV: float = _get_float("RADAR_MIN_EV", -5.5)
+RADAR_MIN_EV: float = _get_float("RADAR_MIN_EV", -3.5)
 
 # Пороги корзин (EV+ / SHARP_CONSENSUS / SHARP_MONEY / PUBLIC_TRAP / FAV_DRIFT_UP / STEAM / MKT_DISAGREE)
 MIN_STEAM_PCT: float = _get_float("MIN_STEAM_PCT", -6.0)
@@ -114,6 +114,8 @@ MKT_DISAGREE_PROB_PP: float = _get_float("MKT_DISAGREE_PROB_PP", 2.5)
 MIN_ODDS: float = _get_float("MIN_ODDS", 1.60)
 MIN_ODDS_EV_PLUS: float = _get_float("MIN_ODDS_EV_PLUS", 1.35)
 MIN_EV_LOW_ODDS_PCT: float = _get_float("MIN_EV_LOW_ODDS_PCT", 2.5)
+# Одиночный EV+ без подтверждений (confs == 0) пускаем только от +2.5% (отсекает слабые 1.0..2.4%)
+MIN_EV_SOLO_PCT: float = _get_float("MIN_EV_SOLO_PCT", 2.5)
 MAX_ODDS: float = _get_float("MAX_ODDS", 5.00)
 MAX_PIN_MARGIN: float = _get_float("MAX_PIN_MARGIN", 6.5)
 MAX_PIN_MARGIN_ESPORTS: float = _get_float("MAX_PIN_MARGIN_ESPORTS", 8.0)
@@ -136,6 +138,8 @@ ODDS_API_MIN_REMAINING: int = _get_int("ODDS_API_MIN_REMAINING", 100 if _IS_20K 
 # TTL кэша в часах (повторные 45-мин сканы читают из SQLite бесплатно!)
 ODDS_API_TTL_HOURS_T1: float = _get_float("ODDS_API_TTL_HOURS_T1", 2.0 if _IS_20K else 18.0)
 ODDS_API_TTL_HOURS_T2: float = _get_float("ODDS_API_TTL_HOURS_T2", 4.0 if _IS_20K else 24.0)
+# Максимальный возраст кэша Odds API (мин) для выдачи флага SHARP_CONSENSUS (защита от устаревшего 18ч кэша)
+ODDS_API_MAX_AGE_SHARP_MIN: int = _get_int("ODDS_API_MAX_AGE_SHARP_MIN", 180)
 
 # До 10 букмекеров в bookmakers= тарифицируются как 1 регион!
 _DEFAULT_BOOKS_FREE = ["betfair_ex_eu", "matchbook", "betonlineag", "lowvig", "pinnacle"]

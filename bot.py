@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ICE-EDGE Telegram Bot v1.5 (Engine v4.5 — Odds API Consensus + Hockey 1X2/ML + Silent Mode + Flexible EV+ + МСК+2).
+ICE-EDGE Telegram Bot v1.5 (Engine v4.5.2 — Odds API Consensus + Hockey 1X2/ML + Silent Mode + Flexible EV+ + МСК+2).
 
 Новое в v1.4:
 - Поднят MIN_ODDS = 1.65 (убирает «тяжёлые» короткие кэфы).
@@ -45,7 +45,7 @@ from aiogram.types import (
 import config
 from db import IceEdgeDB
 from scanner import export_sport_slate, group_signals_by_match, run_full_scan, run_health_check
-from settler import auto_settle_pending
+from settler import auto_settle_pending, run_settle_diagnostic
 import sheets_sync
 
 logging.basicConfig(
@@ -252,7 +252,7 @@ async def cmd_start(message: Message):
     )
 
     text = (
-        "⚡ <b>ICE-EDGE Bot v1.5 (Engine v4.5 · Sharp Consensus · Railway 24/7)</b>\n\n"
+        "⚡ <b>ICE-EDGE Bot v1.5.2 (Engine v4.5.2 · Sharp Consensus · Railway 24/7)</b>\n\n"
         f"• Твой ID: <code>{message.from_user.id}</code>\n"
         f"• Время: <b>{config.DISPLAY_TZ_LABEL}</b> | Мин. кэф: <b>{config.MIN_ODDS:.2f}</b> (EV+ от <b>{config.MIN_ODDS_EV_PLUS:.2f}</b> при +{config.MIN_EV_LOW_ODDS_PCT:.1f}%)\n"
         f"• Авто-пуши: <b>{push_status}</b> (команда <code>/push on|off</code>)\n"
@@ -260,7 +260,7 @@ async def cmd_start(message: Message):
         f"• Автоскан: каждые <b>{config.SCAN_INTERVAL_MIN} мин</b> (посл.: {last_scan_disp}, радар: {radar_cnt})\n"
         f"• Авто-расчёт: каждые <b>{config.SETTLE_INTERVAL_MIN} мин</b> | В игре: <b>{pending_cnt}</b>\n"
         f"• Google Таблица: {gs_status}\n\n"
-        "<b>Команды v1.5:</b>\n"
+        "<b>Команды v1.5.2:</b>\n"
         "• <code>/export</code> — пакет AI (Дайджест + Радар 7 корзин + Сигналы + кнопки срезов, включая Волейбол и Гандбол)\n"
         "• <code>/oddsapi</code> — статус квоты и ручная сверка The Odds API\n"
         "• <code>/push on</code> / <code>/push off</code> — включить/выключить авто-уведомления\n"
@@ -278,9 +278,10 @@ async def cmd_health(message: Message):
     checks = await asyncio.to_thread(run_health_check, db)
     push_st = "ON" if db.is_auto_push_enabled() else "OFF (silent)"
     lines = [
-        "🩺 <b>Диагностика источников ICE-EDGE v1.5</b>",
+        "🩺 <b>Диагностика источников ICE-EDGE v1.5.2</b>",
         f"• PROXY_FOREIGN: <code>{'ON' if config.PROXY_FOREIGN else 'direct'}</code> | PROXY_FONBET: <code>{'ON' if config.PROXY_FONBET else 'direct'}</code>",
-        f"• MIN_ODDS: <code>{config.MIN_ODDS:.2f}</code> (EV+ от <code>{config.MIN_ODDS_EV_PLUS:.2f}</code>) | Авто-пуши: <code>{push_st}</code>",
+        f"• MIN_ODDS: <code>{config.MIN_ODDS:.2f}</code> (EV+ от <code>{config.MIN_ODDS_EV_PLUS:.2f}</code>) | RADAR_MIN_EV: <code>{config.RADAR_MIN_EV:+.1f}%</code> | Solo EV+: <code>≥+{config.MIN_EV_SOLO_PCT:.1f}%</code>",
+        f"• Авто-пуши: <code>{push_st}</code> | Посл. расчёт: <code>{html.escape(db.get_meta('last_settle_diag', 'ещё не было'))}</code>",
         f"• Хранилище: <code>{html.escape(config.DB_PATH)}</code>",
         "",
     ]
@@ -620,6 +621,18 @@ async def cmd_stats(message: Message):
     await message.answer(f"<pre>{html.escape(digest[:3900])}</pre>")
 
 
+@router.message(Command("debug_settle"))
+async def cmd_debug_settle(message: Message):
+    if not is_authorized(message.from_user.id):
+        return
+    msg = await message.answer("🛠 Диагностирую фиды результатов (Фонбет, NHL API, ESPN)...")
+    try:
+        report = await asyncio.to_thread(run_settle_diagnostic, db)
+        await msg.edit_text(report)
+    except Exception as exc:
+        await msg.edit_text(f"❌ Ошибка диагностики: <code>{html.escape(str(exc))}</code>")
+
+
 @router.message(Command("settle"))
 @router.message(F.text == "🔄 Проверить результаты")
 async def cmd_settle(message: Message):
@@ -636,12 +649,14 @@ async def cmd_settle(message: Message):
             await msg.edit_text(f"❌ Ошибка проверки результатов: <code>{html.escape(str(exc))}</code>")
             return
 
+    diag_s = db.get_meta("last_settle_diag", "")
+    diag_line = f"\n<i>Фиды: {html.escape(diag_s)}</i>" if diag_s else ""
     if not settled:
         pend = len(db.get_pending_bets())
         j_txt = f"\n📈 В журнале радара авто-рассчитано: <b>{j_settled}</b>." if j_settled else ""
         await msg.edit_text(
             f"ℹ️ Новых завершённых личных ставок не найдено (PENDING: {pend}).{j_txt}\n"
-            "Если редкая лига не попала в фид — можно рассчитать кнопками в <b>📌 Мои ставки</b>."
+            f"Если редкая лига не попала в фид — можно рассчитать кнопками в <b>📌 Мои ставки</b>.{diag_line}"
         )
         return
 
@@ -882,7 +897,7 @@ async def main():
 
     tg_proxy = resolve_telegram_proxy()
     logger.info(
-        "Запуск ICE-EDGE Bot v1.5 (DB=%s, TZ=%s, MIN_ODDS=%.2f, TG proxy=%s)",
+        "Запуск ICE-EDGE Bot v1.5.2 (DB=%s, TZ=%s, MIN_ODDS=%.2f, TG proxy=%s)",
         config.DB_PATH, config.DISPLAY_TZ_LABEL, config.MIN_ODDS, tg_proxy or "direct",
     )
 

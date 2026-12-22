@@ -181,7 +181,7 @@ def _save_quota_headers(db: IceEdgeDB, headers: dict, utc_date_str: str) -> int:
     return cost
 
 
-def parse_odds_api_events(sport_key: str, raw_events: list) -> List[dict]:
+def parse_odds_api_events(sport_key: str, raw_events: list, fetched_epoch: Optional[int] = None) -> List[dict]:
     """
     Парсит ответ /v4/sports/{sport_key}/odds в нормализованные события с независимым
     взвешенным консенсусом (ext_fair, ext_books) по рынкам 1X2 / ML / SPREAD / TOTAL.
@@ -323,6 +323,7 @@ def parse_odds_api_events(sport_key: str, raw_events: list) -> List[dict]:
                 "home": home,
                 "away": away,
                 "kickoff_dt": kickoff,
+                "fetched_epoch": fetched_epoch,
                 "markets": markets_out,
             })
     return out
@@ -388,7 +389,7 @@ def fetch_odds_api_consensus(
         if cache_fresh and not force:
             try:
                 raw_ev = json.loads(cached["payload_json"])
-                all_events.extend(parse_odds_api_events(sk, raw_ev))
+                all_events.extend(parse_odds_api_events(sk, raw_ev, fetched_epoch=int(cached["fetched_epoch"]) if (cache_fresh and not force) else now_epoch))
                 stats["cached_leagues"] += 1
             except Exception:
                 pass
@@ -398,7 +399,7 @@ def fetch_odds_api_consensus(
             stats["skipped_empty"] += 1
             if cached and (now_epoch - int(cached["fetched_epoch"])) < 86400:
                 try:
-                    all_events.extend(parse_odds_api_events(sk, json.loads(cached["payload_json"])))
+                    all_events.extend(parse_odds_api_events(sk, json.loads(cached["payload_json"]), fetched_epoch=int(cached["fetched_epoch"])))
                     stats["cached_leagues"] += 1
                 except Exception:
                     pass
@@ -413,7 +414,7 @@ def fetch_odds_api_consensus(
             stats["skipped_budget"] += 1
             if cached and (now_epoch - int(cached["fetched_epoch"])) < 86400:
                 try:
-                    all_events.extend(parse_odds_api_events(sk, json.loads(cached["payload_json"])))
+                    all_events.extend(parse_odds_api_events(sk, json.loads(cached["payload_json"]), fetched_epoch=int(cached["fetched_epoch"])))
                     stats["cached_leagues"] += 1
                 except Exception:
                     pass
@@ -442,7 +443,7 @@ def fetch_odds_api_consensus(
                 raw_ev = r.json()
                 if isinstance(raw_ev, list):
                     db.set_odds_api_cache(sk, now_epoch, json.dumps(raw_ev, ensure_ascii=False), len(raw_ev))
-                    all_events.extend(parse_odds_api_events(sk, raw_ev))
+                    all_events.extend(parse_odds_api_events(sk, raw_ev, fetched_epoch=int(cached["fetched_epoch"]) if (cache_fresh and not force) else now_epoch))
                     stats["fetched_leagues"] += 1
             elif r.status_code in (401, 402, 429):
                 logger.warning("Odds API HTTP %s for %s: stopping batch", r.status_code, sk)
@@ -463,10 +464,11 @@ def lookup_external_consensus(
     side: str,
     ext_events: List[dict],
     team_sim_fn,
-) -> Tuple[Optional[float], int]:
-    """Ищет независимый консенсус-кэф (ext_fair, ext_books) среди событий The Odds API."""
+    now_epoch: Optional[int] = None,
+) -> Tuple[Optional[float], int, Optional[int]]:
+    """Ищет независимый консенсус-кэф (ext_fair, ext_books, age_min) среди событий The Odds API."""
     if not ext_events:
-        return None, 0
+        return None, 0, None
     best_ev, best_score = None, 0.0
     for ev in ext_events:
         if ev["sport"] != pin_ev["sport"]:
@@ -481,15 +483,20 @@ def lookup_external_consensus(
             if sc > best_score:
                 best_score, best_ev = sc, ev
     if not best_ev or best_score < 0.72:
-        return None, 0
+        return None, 0, None
 
     mkt = best_ev["markets"].get(market_key)
     if not mkt:
-        return None, 0
+        return None, 0, None
     info = mkt.get(side)
     if not info:
-        return None, 0
-    return float(info["fair_odds"]), int(info["books"])
+        return None, 0, None
+
+    age_min: Optional[int] = None
+    f_ep = best_ev.get("fetched_epoch")
+    if f_ep is not None and now_epoch is not None:
+        age_min = max(0, int((now_epoch - int(f_ep)) // 60))
+    return float(info["fair_odds"]), int(info["books"]), age_min
 
 
 def fetch_odds_api_scores(
